@@ -1497,8 +1497,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     /**
      * Write already-sealed wire bytes (`LE64(packet) || AES-CCM(frame)`) verbatim to `e5332018`.
      *
-     * This is the transport/counter-replay experiment path: nothing is re-sealed, so replay_bench /
-     * forge behaviour can be reproduced from the phone. The bytes are decrypted with the current
+     * This is the transport/counter-replay experiment path: nothing is re-sealed, so counter-replay /
+     * forged-frame behaviour can be reproduced from the phone. The bytes are decrypted with the current
      * session keys when possible purely to report the decoded opcode; a blob that does not decrypt
      * is still written (that is a legitimate experiment).
      *

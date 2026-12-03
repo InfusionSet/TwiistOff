@@ -181,7 +181,7 @@ class ProtocolConstantsTest {
      */
     @Test
     fun nackNextTherapyNumberIsReadFromTheRightOffset() {
-        // Real 26-byte captures from the bench session (pump S/N <pump-serial>).
+        // Real 26-byte NACK payloads from a pump.
         assertEquals(0x2CE8, ProtocolStatus.nackNextTherapyNumber(hex("8400EE13E82C000A00000000000058020000000000002A122610")))
         assertEquals(0x3139, ProtocolStatus.nackNextTherapyNumber(hex("8400F4133931F41300000000000000000000000000002A125312")))
         assertEquals(0x51D4, ProtocolStatus.nackNextTherapyNumber(hex("8400EE13D451000A0000000000000000000000000000110D5104")))

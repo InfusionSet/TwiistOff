@@ -16,7 +16,7 @@ object RawWireBytes {
     const val COMMAND_CHARACTERISTIC = "e5332018"
 
     /**
-     * Hard cap for a single write. The historic scripts never exceeded 255 bytes; larger blobs are
+     * Hard cap for a single write. Pre-sealed command frames stay under 255 bytes; larger blobs are
      * almost certainly a paste error and are refused explicitly instead of being chunked (chunking
      * would change the wire bytes and invalidate the counter experiment).
      */

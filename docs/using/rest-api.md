@@ -97,8 +97,7 @@ established with `POST /pump/arm` (LTSS body required; you must own the pump). C
   `{"ok": false, "error": "not armed"}` (raw-wire: "not armed - raw wire bytes are sealed with the
   session keys").
 - Arming **requires ATT MTU 247**; `arm` requests it and fails with a clear error when the granted
-  MTU is not 247. `POST /mtu?value=247` is the explicit route (restored for the 20 `tools/scratch`
-  scripts that called it when it did not exist).
+  MTU is not 247. `POST /mtu?value=247` requests MTU 247 explicitly.
 - A link drop invalidates the session; reconnect, then arm again.
 - **Session state is cleared at every lifecycle boundary.** `connect`, `disconnect`, `reconnect`,
   a link transition and the start of every `arm` all drop the cached channel/keys, packet counter,
@@ -345,9 +344,8 @@ On failure the request still answers `200` with the reason:
 ```
 
 - `400` when `value` is missing, not an integer, or outside 23–517.
-- **History:** this route did not exist in the app until 2026-11-30 even though 20 exported
-  `tools/scratch` scripts began with it (they 404'd silently) and `PumpLink.arm` requested MTU 247
-  internally. It is restored here and `PumpLink.arm` now fails loudly unless 247 was granted.
+- `PumpLink.arm` also requests MTU 247 itself and fails loudly unless 247 is granted; this route is
+  the explicit request, for a client that wants the MTU settled before arming.
 
 #### `GET /setup[?blob=HEX]`
 
@@ -1111,8 +1109,8 @@ curl -s -X POST "http://127.0.0.1:8090/pump/time"
 
 Writes **already-sealed wire bytes** (`LE64(packet) || AES-CCM(appKey, nonce=packet)(frame)`)
 **verbatim** to the command characteristic `e5332018` (body may carry the hex instead of `?hex=`).
-Nothing is re-sealed, so this reproduces the `replay_bench.ps1` / `forge_*.py` / `seq_sweep.py`
-transport experiments from the phone instead of a PC.
+Nothing is re-sealed, so counter-replay, forged-frame and packet-number-sweep transport experiments
+run from the phone with the bytes exactly as they were sealed.
 
 - Requires an **armed session** (the bytes are sealed with the session keys).
 - Max **255 bytes**; empty/odd/invalid hex is a `400`.

@@ -16,8 +16,7 @@ import java.util.TimeZone
  *                       ^^^^ therapy number
  * ```
  *
- * The audit's `tools/scratch/settime.py` helper only built the 4-byte time field; sending that (or a
- * 4-byte Simple payload) is refused by the pump with NACK `0x1403 invalid message length` — measured
+ * Sending only the 4-byte time field (or a 4-byte Simple payload) is refused by the pump with NACK `0x1403 invalid message length` — measured
  * live on 2026-11-30. A wrong pump clock skews every logged history timestamp, reminder and
  * scheduling decision, so `PumpLink.setTime` verifies the result against the next `pumpStatus`
  * (payload bytes 8-11) instead of trusting the acknowledgement alone.

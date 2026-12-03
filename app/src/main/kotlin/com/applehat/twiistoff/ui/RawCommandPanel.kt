@@ -32,14 +32,14 @@ import com.applehat.twiistoff.protocol.RawCommand
 import com.applehat.twiistoff.protocol.RawWireBytes
 
 /**
- * Dev -> Raw: two developer capabilities that only existed as `tools/scratch` scripts before.
+ * Dev -> Raw: two developer capabilities.
  *
  *  1. **Raw command**: any opcode + payload through the sealed channel, with an explicit
  *     Simple/Therapy/Auto prefix policy, a `pump/ready` precondition and a confirmation for
  *     delivery-range opcodes. Backed by the same paths as `/pump/command` and
  *     `/pump/command-token`.
  *  2. **Transport experiment**: write PRE-SEALED wire bytes verbatim to `e5332018` (counter replay /
- *     forge experiments from [replay_bench.ps1] and the forge_* scripts), decoded for the log when
+ *     forged-frame experiments), decoded for the log when
  *     the current session keys can open it.
  */
 @Composable
@@ -157,8 +157,8 @@ fun RawCommandPanel(vm: MainViewModel) {
                 Text("Transport experiment - pre-sealed wire bytes", style = MaterialTheme.typography.titleMedium)
                 Text(
                     "Writes already-sealed bytes (LE64(packet) || AES-CCM(frame)) VERBATIM to " +
-                        "${RawWireBytes.COMMAND_CHARACTERISTIC}. Nothing is re-sealed, so this reproduces " +
-                        "replay_bench / forge counter experiments from the phone. The bytes are decoded with " +
+                        "${RawWireBytes.COMMAND_CHARACTERISTIC}. Nothing is re-sealed, so counter-replay and " +
+                        "forged-frame experiments run from the phone. The bytes are decoded with " +
                         "the current session keys when possible, only to report the opcode. Max " +
                         "${RawWireBytes.MAX_BYTES} bytes. Requires an armed session.",
                     style = MaterialTheme.typography.bodySmall,
