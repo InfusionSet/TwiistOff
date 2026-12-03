@@ -2,6 +2,11 @@
 
 Each entry is one published snapshot of TwiistOff. Newest first.
 
+## Snapshot 5 — 2026-12-03
+
+Release build fix only: the `.sha256` attached to each release names the APK file itself, so `sha256sum -c` works next
+to a download. No app or documentation changes.
+
 ## Snapshot 4 — 2026-12-03
 
 Release build fix only: the release workflow installs the Android platform under its current package name. No app or

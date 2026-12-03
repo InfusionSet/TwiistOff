@@ -78,7 +78,8 @@ jobs:
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk "dist/TwiistOff-$VERSION.apk"
-          sha256sum "dist/TwiistOff-$VERSION.apk" | tee "dist/TwiistOff-$VERSION.apk.sha256"
+          # Hash from inside dist/ so the .sha256 names the bare file and `sha256sum -c` works next to a download.
+          (cd dist && sha256sum "TwiistOff-$VERSION.apk" | tee "TwiistOff-$VERSION.apk.sha256")
 
       - name: Release notes from CHANGELOG.md
         run: |
