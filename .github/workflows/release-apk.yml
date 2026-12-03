@@ -64,7 +64,7 @@ jobs:
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           (yes || true) | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" --install "platforms;android-37"
+          "$SDKM" --install "platforms;android-37.0"   # since API 36, platform packages carry a minor version
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
       - uses: gradle/actions/setup-gradle@v4

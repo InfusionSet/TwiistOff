@@ -2,6 +2,11 @@
 
 Each entry is one published snapshot of TwiistOff. Newest first.
 
+## Snapshot 4 — 2026-12-03
+
+Release build fix only: the release workflow installs the Android platform under its current package name. No app or
+documentation changes.
+
 ## Snapshot 3 — 2026-12-03
 
 Release build fix only: the workflow that attaches `TwiistOff-X.Y.Z.apk` to each release now sets up the Android SDK
