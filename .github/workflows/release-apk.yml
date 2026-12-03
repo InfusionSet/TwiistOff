@@ -58,10 +58,14 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Android platform
-        run: sdkmanager "platforms;android-37"
+      # The runner image ships the Android SDK (ANDROID_HOME). Accept its licenses and add the platform the app
+      # compiles against; Gradle fetches the matching build-tools itself.
+      - name: Android SDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "platforms;android-37"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
 
       - uses: gradle/actions/setup-gradle@v4
 

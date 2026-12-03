@@ -2,6 +2,11 @@
 
 Each entry is one published snapshot of TwiistOff. Newest first.
 
+## Snapshot 3 — 2026-12-03
+
+Release build fix only: the workflow that attaches `TwiistOff-X.Y.Z.apk` to each release now sets up the Android SDK
+itself. No app or documentation changes.
+
 ## Snapshot 2 — 2026-12-03
 
 The docs site has moved to <https://applehat.github.io/TwiistOff/> (this repository is now `applehat/TwiistOff`).
