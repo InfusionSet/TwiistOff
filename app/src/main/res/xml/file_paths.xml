@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Session exports are written here, then shared via the Android share sheet. -->
+    <cache-path name="exports" path="exports/" />
+</paths>

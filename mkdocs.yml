@@ -1,0 +1,70 @@
+site_name: TwiistOff
+site_description: Proof-of-concept driver, bench-testing tool and protocol documentation for the Sequel Twiist pump. Bench hardware only.
+site_url: https://applehat.github.io/TwiistOff-public/
+repo_url: https://github.com/applehat/TwiistOff-public
+repo_name: applehat/TwiistOff-public
+edit_uri: ""
+docs_dir: docs
+copyright: AGPL-3.0. Not a medical device. Bench hardware only — never on a person.
+
+theme:
+  name: material
+  logo: assets/twiistoff-logo.png
+  favicon: assets/twiistoff-logo.png
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - toc:
+      permalink: true
+      # GitHub-style anchors, so in-page links work the same on GitHub and on the site.
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+
+nav:
+  - Home: index.md
+  - Status: status.md
+  - Using TwiistOff:
+      - Build and install: using/build-and-install.md
+      - App tour: using/app-tour.md
+      - Pairing and setup: using/pairing-and-setup.md
+      - Bonding and export: using/bonding-and-export.md
+      - Bench testing: using/bench-testing.md
+      - Self-diagnosis: using/self-diagnosis.md
+      - REST API: using/rest-api.md
+      - Troubleshooting: using/troubleshooting.md
+  - Writing a driver:
+      - driver/index.md
+      - BLE and session: driver/ble-and-session.md
+      - Crypto and transport: driver/crypto-and-transport.md
+      - Status fields: driver/status-fields.md
+      - Alarms, alerts and NACKs: driver/alarms-and-nacks.md
+      - Setup and recovery: driver/setup-and-recovery.md
+      - Delivery: driver/delivery.md
+      - History and log records: driver/history-log-records.md
+      - Command catalogue: driver/commands.md
+      - State model: driver/state-model.md

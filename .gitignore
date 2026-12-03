@@ -1,0 +1,34 @@
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+bin/
+gen/
+out/
+
+# Never commit captures, logs, session exports or local scratch
+captures/
+*.log
+*.pcap
+*.pcapng
+*.btsnoop
+twiistoff-session-*.txt
+.scratch/
+
+# Docs site build
+site/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*~
+*.swp

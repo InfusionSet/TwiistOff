@@ -1,0 +1,154 @@
+# BLE and session
+
+> **Bench hardware only.** Everything here can start or change insulin delivery. Use it only with
+> pump hardware that is not connected to any living subject. See [bench testing](../using/bench-testing.md).
+
+## 1. BLE surface
+
+### Advertising
+
+- Complete local name = the pump's serial (shape: eight digits + a letter, e.g. `00000000M`).
+- Manufacturer company ID **`0x026B`** plus a short status payload.
+- Advertising address is a rotating **RPA**. Lock by name / company ID, not by address.
+- The pump does **not** advertise continuously. On this unit it advertises after a successful
+  button hold (about 5 seconds until the Ready Beep, cassette off for pairing) or after a link
+  drop. Bursts last tens of seconds. A peer that wants to stay connected must keep the link
+  alive; after a drop the user has to press the button again.
+
+### Link
+
+- Nordic radio, BLE 5.x. Link upgrades to LE 2M, DLE, ~30 ms connection interval.
+- **ATT MTU 247 is required.** Without it the arm write is ignored and the pump never streams.
+- Pairing: **LE Secure Connections, Passkey Entry, Bonding + MITM**. The 6-digit PIN printed on
+  the pump label is the BLE passkey. Encryption starts ~8 seconds after connect. After that,
+  ATT on the air is ciphertext to a passive sniffer; a bonded peer (TwiistOff, or your own
+  client) sees ATT in the clear because the stack already has the session keys.
+- The passkey authenticates the exchange; it is **not** enough for a passive sniffer to decrypt
+  an LE SC session (Bluetooth Core Spec Vol. 3 Part H). To read post-bond ATT, be a bonded
+  endpoint you control.
+- Also present: GAP, GATT, and Nordic Secure DFU service `0xFE59` (buttonless UUID
+  `8ec90004-f315-4f60-9fb8-838830daea50`, with-bond-sharing).
+
+### Custom GATT service
+
+One custom 128-bit service: `e5331fe0-977c-11e5-a837-0800200c9a66`. Characteristic UUIDs share
+the form `e533XXXX-977c-11e5-a837-0800200c9a66`.
+
+| Suffix | Properties | Role (as used by TwiistOff) |
+|--------|------------|-----------------------------|
+| `e5332001` | read / indicate | RIS block: five u16 LE `risMessagesMajor, risMessagesMinor, risEventsMajor, risEventsMinor, pumpOperatingMode` (this unit: 13.76 / 14.32 / mode 1 = full app; mode 0 = bootloader). Re-indicated at a reboot and ~0.2 s before a cassette-detach status |
+| `e5332018` | write (no response) | **command channel** — every sealed frame is written here |
+| `e533201c` | notify | **pump → app channel** — sealed frames from the pump |
+| `e5332022` | write / notify | unused by TwiistOff; purpose ⛔ **TBD** |
+| `e5332023` | read / write / notify | **session material**: 16-byte salt + u32 start sequence; write `0x01` to arm. A **notification** here (20 bytes) means the pump has **re-keyed the session** (seen at every reboot) — see §2.1 |
+| `e5332024` | read | **session salt** (16 bytes, rotates per connection) |
+| `e5332025` | write / notify | RPC channel. TwiistOff never writes it, but the pump pushes sealed frames here unprompted (a burst after `startBasal`, a stream while basal runs); contents ⛔ **TBD** (undecoded) |
+| `e5332026` | read | constant 32-byte value |
+| `e5332027` | write / notify | replacement / provisioning data (see below) |
+
+### Replacement / provisioning data (`e5332027`)
+
+The pump holds a cloud-issued **replacement blob** used to (re-)provision its registration material.
+It is not a fixed size:
+
+```
+info (538 B, big-endian header)
+  off  0  u32  recoverVersion               = 0
+  off  4  u32  recoverSigVersion            = 1
+  off  8  u32  recoverCryptVersion          = 1
+  off 12  u64  recoverExpirationDate_UTC    Unix seconds = issue time + exactly 180 days
+  off 20  390  recoverBLOB                  opaque, pump-bound material
+  off 410 128  reserved                     all zero
+then a DER ECDSA P-256 signature (70-72 B) appends => total 608-610 B.
+```
+
+- **Write:** the blob is written in 243-byte chunks (the count follows the actual length:
+  243/243/122-124). A wrong or foreign blob can de-provision the unit — bench-only, user-approved
+  experiments only.
+- **Read back:** a plain GATT read is refused. With the notify CCCD on `e5332027` enabled, a
+  **write-without-response** to `e5332027` (the readback trigger) makes the pump push
+  `[packetNum(1 B) | up to 243 B data]`, packets 1..N, then packet 255 with a 1-byte status
+  (`0` = success). At MTU 247 this returns the complete stored blob; at MTU 23 it is truncated.
+- The blob **rotates on every cloud re-registration**; the LTSS is not recoverable from it with
+  public material. Established by bench analysis of the blob's own structure;
+  TwiistOff implements preview/write and notification-based readback in `pump/ReplacementData.kt`
+  and `PumpLink`, exposed as `POST /pump/replacement` and `GET /pump/replacement/readback`
+  ([REST API](../using/rest-api.md)).
+
+**State — write 🟡 Partial, adoption ⛔ TBD.** A chunked write to `e5332027` is acknowledged by the
+pump (`FF00`), armed or in pairing mode, and the stored blob reads back byte-for-byte at MTU 247. What
+is **not** achieved is **adoption**: a readback after a write still showed the previously stored blob,
+so the pump did not start using the written blob as its registration material. What makes the pump
+adopt a blob, and whether it binds its credentials to one unit, are open (see
+[Pairing and setup §9](../using/pairing-and-setup.md#9-open-questions-blob-adoption-and-pump-binding)).
+Do not treat "write acked" as "pump provisioned".
+
+Pre-bond you can connect, exchange MTU 247, discover GATT, read the Device Name and
+`e5332001`. Enabling notify on some characteristics (notably `e5332027`) returns *Insufficient
+Authentication* and triggers bonding.
+
+### Bonding in TwiistOff
+
+See [Pairing and setup](../using/pairing-and-setup.md) for the complete pairing/re-pairing procedure (including what still
+requires the official app) and [Bonding and export](../using/bonding-and-export.md) for the bond
+mechanics in detail. Summary: **Connect** tab → Scan → tap the serial → Bond (or Advanced → GATT
+explorer → Subscribe all) → enter the label PIN; then arm with the LTSS on the same page (or
+`POST /pump/arm` over the bridge). The Connect page and `GET /setup` share one state machine
+(`pump/PairingFlow.kt`).
+
+## 2. Session setup (arming)
+
+Order matters:
+
+1. Connect and request **MTU 247**.
+2. Enable notifications on the `e533*` characteristics (at least `201c`, `2023`, `2025`,
+   `2027`, `2001`).
+3. Read `e5332024` → 16-byte **session salt**.
+4. Read `e5332023` → 16-byte salt + **u32 start sequence** (last 4 bytes, little-endian).
+5. Write a single byte `0x01` to `e5332023` (**arm**).
+6. The pump starts streaming sealed status frames on `e533201c` (about every **5 s** on an armed
+   TwiistOff link, measured 2026-12-02).
+
+TwiistOff does this in `pump/PumpLink.arm`. A new **BLE connection** means a new salt, a new start
+sequence and a new numbering chain; the salt does not change just because you re-arm on an existing
+connection. Restart the session whenever the link drops.
+
+**Inherited-link trap (measured 2026-11-30).** An app update / reinstall kills the app while the
+pump link is up, and the restarted process can attach to the inherited BLE link. The pump never sees
+a new connection, keeps serving the **old** session (same `e5332024` salt), and an arm on that link
+reports the previous salt as a fresh session; when the orphaned link finally goes away the session
+collapses (`armed:false`, commands get no response). TwiistOff therefore:
+
+- recycles the inherited link on the **first connect after the app process starts** (establish, tear
+  the client down, establish the real connection), so the pump issues fresh session material;
+- clears every piece of cached session material on connect, on a link transition, and at the start
+  of every arm;
+- treats an arm as successful only after a `pumpStatus` frame **sealed with the new session keys**
+  has arrived (the sealed frame is the proof the handshake worked).
+
+A `/pump/arm` that cannot get such a frame fails with an explicit "arm handshake not confirmed"
+error instead of reporting a previous session as freshly armed. See
+[REST API §5.6](../using/rest-api.md#56-pump-session).
+
+### 2.1 Re-key, reboot and re-arm
+
+Measured on the bench 2026-12-02 (✅ Verified).
+
+- **A pump reboot leaves the old session half-alive.** After an `alarmReset` reboot the BLE link stays
+  up and status frames keep decrypting under the old keys, but **commands are no longer answered**.
+  (A battery change drops BLE anyway, so it always needs a fresh connect and arm.)
+- **Re-arming on the existing link is enough** — no disconnect: arm again with the same LTSS (new start
+  sequence 1), and the command path works again.
+- **The reboot signature on the link**, in order: a 20-byte **notification on `e5332023`** (the pump
+  publishing new session material — treat it as a re-key and restart the counters),
+  one or more `e5332001` RIS indications, then the status frame `seq` restarts at 1 and `resetCount`
+  (bytes 30–31) goes up by one. With a cassette attached the boot self-test then runs by itself.
+- **Driver rule:** on a re-key notification, or on a status-`seq` restart / `resetCount` change →
+  re-arm on the same link → prove the command path with a read-only `getLogRecord` → only then send
+  therapy commands.
+
+**TwiistOff today:** detects the reboot from the status stream (`seq` restart or `resetCount` change, fed
+before the rebooted status is published), re-arms automatically on the same link with the stored LTSS,
+sends one read-only log read, and refuses therapy commands until that read is answered
+(`commandPath` `REBOOTED → REARMING → UNPROVEN_AFTER_REARM → PROVEN`). It does **not** yet use the
+`e5332023` notification itself as the trigger (it records it only).

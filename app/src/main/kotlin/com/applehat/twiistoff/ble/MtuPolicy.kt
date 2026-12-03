@@ -1,0 +1,43 @@
+package com.applehat.twiistoff.ble
+
+/**
+ * ATT MTU policy for the pump command channel.
+ *
+ * The pump needs **ATT MTU 247** before it will accept the arm write and start streaming sealed
+ * frames: at the default MTU (23) or any smaller negotiated value the arm byte is ignored and no
+ * status frames arrive. The app requests 247 inside `PumpLink.arm`, and the debug bridge exposes
+ * `POST /mtu?value=247` for scripts (see docs/using/rest-api.md).
+ *
+ * This object holds the decision as pure code so it is unit-tested: a silent change from 247 would
+ * otherwise surface only as "the pump does not answer".
+ */
+object MtuPolicy {
+
+    /** The only MTU the pump command channel works with (verified bench value). */
+    const val REQUIRED = 247
+
+    /** ATT notification/write header overhead: payload = MTU - 3. */
+    const val ATT_OVERHEAD = 3
+
+    /**
+     * Null when [granted] is usable for the command channel, else a clear operator-facing reason.
+     * [granted] is null when the MTU request itself failed (e.g. not connected).
+     */
+    fun grantedErrorMessage(granted: Int?): String? = when {
+        granted == null ->
+            "MTU request failed: no granted value (is the link connected?). The pump command " +
+                "channel requires MTU $REQUIRED; connect, then retry."
+        granted != REQUIRED ->
+            "granted MTU $granted, but the pump command channel requires MTU $REQUIRED. " +
+                "At MTU $granted the arm write is ignored and the pump never streams. " +
+                "Request MTU $REQUIRED first (POST /mtu?value=$REQUIRED or the Device tab button)."
+        else -> null
+    }
+
+    /** One-line status, e.g. "MTU 247 (required: 247)". */
+    fun describe(granted: Int?): String =
+        if (granted == null) "MTU unknown (not connected or not requested)" else "MTU $granted (required: $REQUIRED)"
+
+    /** Whether [granted] is enough for the command channel. */
+    fun isUsable(granted: Int?): Boolean = granted == REQUIRED
+}

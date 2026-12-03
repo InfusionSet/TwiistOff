@@ -1,0 +1,133 @@
+# Delivery
+
+> **Bench hardware only.** Everything here can start or change insulin delivery. Use it only with
+> pump hardware that is not connected to any living subject. See [bench testing](../using/bench-testing.md).
+
+## 7. Delivery
+
+All verified on an off-body saline bench. Amounts below are what the pump reported back.
+
+| Command | Opcode | State | Notes |
+|---------|--------|-------|-------|
+| `startBasal` | 0x8100 | ✅ Verified | Therapy; therapy number + 42-byte record |
+| `stopBasal` | 0x8103 | ✅ Verified | drops basal to zero |
+| `temporaryOverrideBasal` | 0x8102 | ✅ Verified | **absolute U/h** temp basal; verified live 2026-11-30 end to end (the driver primitive) |
+| `temporaryModifyBasal` | 0x8101 | 🟡 Partial | **percent** temp basal; verified live 2026-11-30 but only 50 % / 120 % confirmed — full range ⛔ TBD |
+| `stopTempBasal` | 0x8104 | ✅ Verified | cancels either form; verified live 2026-11-30 |
+| Bolus calculator / deliver | 0x8400 | ✅ Verified | **the calculator message is also the delivery command** |
+| `stopNormalBolus` | 0x8200 | ✅ Verified | stops an in-flight normal bolus |
+| `stopExtendedBolus` | 0x8201 | 🧪 Identified | not yet exercised. Extended-bolus *start* is ⛔ TBD (not built) |
+| `stopCannulaFillBolus` | 0x8202 | 🧪 Identified | stop a running cannula fill; identified 2026-11-30, **not yet exercised on the bench** |
+| `startCannulaFill` | 0x820A | 🧪 Identified | Therapy; volume UE2 (e.g. 0.70 U = `0x0046`); not yet sent by TwiistOff on the bench |
+
+### Temporary basal (0x8102 absolute / 0x8101 percent / 0x8104 stop) — verified live 2026-11-30
+
+All three commands are **Therapy** commands, so the value below is sent after the 2-byte therapy
+number. Verified on the bench pump (saline, off-body); every claim here was
+measured on the bench.
+
+```
+0x8102 temporaryOverrideBasal : token(2) || rate_UE2PerHour(2 LE) || duration_minutes(2 LE)
+0x8101 temporaryModifyBasal   : token(2) || adjustmentPercent(2 LE) || duration_minutes(2 LE)
+0x8104 stopTempBasal          : token(2)
+```
+
+Responses: `0x8182`, `0x8181` and `0x8184`, each a 4-byte TherapyResponseMessage
+(`echoTherapyNumber u16 | nextTherapyNumber u16`), i.e. the next token is the last two bytes.
+
+Measured pump limits (outside → NACK `0x13EE` `NackRangeCheckFailed`):
+
+| Field | Accepted | Refused (measured) | NACK debug fields |
+|-------|----------|--------------------|-------------------|
+| absolute rate | **0.00** (special zero rate) or **0.10–22.00 U/h** | 0.01–0.09 U/h, 22.01+ U/h | `debug1` = duration, `debug2` = rate, `debug3` = 2200 (max basal rate) |
+| percent | 50 % and 120 % accepted (range not mapped) | — | — |
+| duration | **30–1440 minutes** | 29, 1441 minutes | `debug1` = duration, `debug2` = rate, `debug3` = 2200 |
+
+Behaviour measured on the bench:
+
+- **Set**: accepted from a configured pump (`configurationState 0x1FFF`) in a fresh session, with no
+  in-session `verifyTherapySettings` (see §6). The next `pumpStatus` already showed the effect.
+- **Replaced**: a second temp-basal command while one is running — either form, even with the same
+  parameters — is refused with NACK `0x13ED` `NackBadSequence` (`debug1 = 13`). **Cancel first**
+  (`0x8104`), then set the new one. `0x8104` is accepted even when nothing is running.
+- **Cancelled**: `0x8104` answered `0x8184`; the next status cleared bytes 41/46-51/68-69 and the
+  basal rate returned to the programmed pattern value (2.00 U/h in the test).
+- **Expired**: the temp basal ends by itself when the duration runs out; `pumpStatus` bytes 48-49 count
+  down each pump minute and the pump logs the same end-of-temp-basal records as a cancel
+  (`0x00E2`, `0x0057`, then `0x0053`/`0x007C` with mode 1). *Measured mid-run and after expiry on
+  2026-11-30.*
+
+`pumpStatus` during a temp basal (verified values):
+
+| Field | Absolute `0x8102` (0.50 U/h on a 2.00 U/h pattern) | Percent `0x8101` (50 % on 2.00 U/h) |
+|-------|----------------------------------------------------|-------------------------------------|
+| byte 41 `netBasalRate_percent` (i8) | -75 | -50 |
+| bytes 42–43 `basalRate_UE2` | **50 = 0.50 U/h** (actual delivered rate) | **100 = 1.00 U/h** |
+| bytes 46–47 requested minutes | 30 | 30 |
+| bytes 48–49 remaining minutes | counts down 30 → 0 | same |
+| bytes 50–51 `tempBasalModifier_percent` | **0** (absolute override) | **50** |
+| bytes 68–69 `netBasalRate_UE2PerHour` (i16) | -150 (-1.50 U/h delta) | -100 |
+
+Pump-log records observed for temp basal (raw types; the labels are descriptive):
+
+| Type | Size | Data | Meaning |
+|------|------|------|---------|
+| `0x0055` | 4 | `rate_UE2PerHour u16 \| duration_minutes u16` | absolute override started (the 0x8102 value) |
+| `0x0056` | 4 | `percent u16 \| duration_minutes u16` | percent modify started (the 0x8101 value) |
+| `0x0057` | 2 | `0000` | temp basal ended (cancel or expiry) |
+| `0x0053` | 18 | `rate u16 \| mode u16 \| programmed u16 \| …` | basal state change; mode is `BasalState` |
+| `0x007C` | 10 | `rate u16 \| mode u16 \| programmed u16 \| remaining_sec u32` | basal-rate event; mode 3 = absolute override, 6 = percent modify, 1 = pattern |
+| `0x00E2` | 2 | `BasalState u16` | the state value (1 pattern, 3 override, 6 modify) |
+
+For a driver, **0x8102 is the useful primitive**: automated-delivery apps command an absolute U/h temporary
+rate, and that is exactly this opcode — no percent math layer and no need to know the programmed
+pattern rate. Verified: 0.50 U/h for 30 minutes on a 2.00 U/h pattern delivered 0.50 U/h and returned
+to 2.00 U/h after cancel.
+
+### Bolus payload (0x8400)
+
+17 bytes, no therapy prefix in the builder (the therapy number is prepended by the send path):
+
+```
+0-1   glucoseValue_mgPerdLE2
+2-3   recommendedBolus_UE2
+4-5   normalBolus_UE2          ← the amount actually delivered (verified)
+6-7   activeInsulin_UE2
+8-9   targetRangeLow_mgPerdLE2
+10-11 targetRangeHigh_mgPerdLE2
+12-15 bolusCalcTime_UTC (seconds since 2008-01-01)
+16    targetOverrideActive
+```
+
+Verified amounts: 0.37, 0.50, 1.00, 1.25, 5.00 and 6.00 U all delivered as sent. Progress is visible
+in `pumpStatus` bytes 52–57 (id / requested / delivered). The response `0x8480` is
+`consumedTherapy(2) | nextTherapy(2) | bolusId(2)`: take the next therapy number from bytes 2–3 —
+mistaking the bolus ID for the therapy number desyncs the chain.
+
+Measured on the bench 2026-12-02:
+
+- **Max bolus is enforced by the pump:** a bolus above the configured max is refused `0x13EE`, and the
+  NACK's debug fields carry the requested amount and the limit, so a driver can say "requested >
+  limit" from the NACK alone.
+- **Rate:** about 0.18 U per 5 s status push (~2.2 U/min); 6.00 U took ~4 min. A new bolus is accepted
+  as soon as the previous one completes.
+- **"Delivered" follows plunger travel, not flow.** Into a sealed but compliant cap ~11 U "delivered"
+  without an occlusion alarm; `delivered == requested` does not prove fluid left the line.
+- **Occlusion:** into a blocked, pressurised line the plunger never advanced and ~50 s after the start
+  the pump raised `occlusion` + `bolusStopped` (recovery: §6.2). The reboot zeroes the status bolus
+  fields; **the true delivered amount of a stopped bolus is in pump-log record `0x005A`** (§8).
+- Status byte 76 is the bolus **category** (5 = manual bolus for every `0x8400`, 1 = pump-button bolus).
+
+**Byte-offset trap (cost an early bench probe a false conclusion, 2026-11-30).** A "0.1 U" probe sent as
+`00000000000A000028232823…` puts `00 0A` at bytes 4–5, i.e. `normalBolus_UE2 = 0x0A00 = 2560 =
+25.60 U`, and the pump refuses it with **NACK `0x13EE` range check failed** — not the delivery gate.
+The NACK's debug fields carry the values the check used: `debugValue1` = the offending amount
+(2560) and `debugValue3` = the pump's max bolus limit (600 = 6.00 U). With the amount at the right
+offset (`0A 00` at bytes 4–5 = 10) the same command is accepted with `0x8480`, and the pump log
+records `EV_NORMAL_BOLUS_COMPLETED` (`0x005B`) with `deliveredVolume = 10`. The gate
+(`verifyTherapySettings` returning `01`) is a separate, real precondition for delivery; it is not
+what `0x13EE` reports. `BolverPayload`/`BolusPayload.kt` builds the amount at the right offset —
+hand-built payloads are where this trap lives.
+
+`protocol/BolusPayload.kt` builds this; the non-amount fields currently carry fixed defaults
+and do not affect the delivered volume (proven by delivering several different amounts).
