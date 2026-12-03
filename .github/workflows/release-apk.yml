@@ -99,7 +99,8 @@ jobs:
       - name: Commit the version to main
         run: |
           git fetch origin main
-          git checkout -B main origin/main
+          # The build edited gradle.properties on the tag's tree; the values are saved in $RUNNER_TEMP, so drop the edit.
+          git checkout -f -B main origin/main
           for key in twiistoffVersionName twiistoffVersionCode; do
             line="$(grep "^$key=" "$RUNNER_TEMP/gradle.properties")"
             grep -q "^$key=" gradle.properties && sed -i "s/^$key=.*/$line/" gradle.properties || echo "$line" >> gradle.properties

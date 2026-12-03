@@ -2,6 +2,11 @@
 
 Each entry is one published snapshot of TwiistOff. Newest first.
 
+## Snapshot 6 — 2026-12-03
+
+Release build fix only: the release workflow's last step (recording the version on `main`) no longer fails when
+`main` already has it. No app or documentation changes.
+
 ## Snapshot 5 — 2026-12-03
 
 Release build fix only: the `.sha256` attached to each release names the APK file itself, so `sha256sum -c` works next
