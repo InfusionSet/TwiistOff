@@ -11,8 +11,10 @@ android {
         applicationId = "com.applehat.twiistoff"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-scaffold"
+        // The public repo's release workflow writes these into gradle.properties when a vX.Y.Z tag is pushed there;
+        // builds without them (this repo, local checkouts) report "dev".
+        versionCode = (project.findProperty("twiistoffVersionCode") as String?)?.toInt() ?: 1
+        versionName = (project.findProperty("twiistoffVersionName") as String?) ?: "dev"
     }
 
     buildTypes {

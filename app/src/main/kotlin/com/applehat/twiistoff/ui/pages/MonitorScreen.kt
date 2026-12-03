@@ -102,6 +102,10 @@ fun MonitorScreen(vm: MainViewModel) {
             MetricRow("Alarms", com.applehat.twiistoff.protocol.ProtocolStatus.alarmText(s.alarmBits ?: 0, s.alarmCode))
             MetricRow("Alerts", com.applehat.twiistoff.protocol.PumpMessages.run { labels(alerts(s.alertBits)) })
             MetricRow("Notices", com.applehat.twiistoff.protocol.PumpMessages.run { labels(notices(s.noticeBits)) })
+            MetricRow("Pump sounding", com.applehat.twiistoff.pump.PumpConditions.audioText(s.notificationAudioBitField))
+            MetricRow("Configuration", s.configurationState?.let { if (it == 0x1FFFL) "configured (0x1FFF)" else "0x%04X - NOT configured".format(it) })
+            MetricRow("Pump loop status", s.loopStatus?.let { l -> listOfNotNull(l.ringColorName, l.grayReasonName, l.calculationStageName).joinToString(" · ") + if ((l.notificationAudioBits ?: 0) != 0) " · sounding " + com.applehat.twiistoff.pump.PumpConditions.audioText(l.notificationAudioBits) else "" })
+            MetricRow("Firmware (RIS messages)", com.applehat.twiistoff.pump.RisGate.format(s.risMessagesVersion))
         }
 
         SectionCard(title = "Session") {

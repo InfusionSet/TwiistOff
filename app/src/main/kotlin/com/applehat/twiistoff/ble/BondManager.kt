@@ -110,6 +110,20 @@ class BondManager(context: Context, private val prefs: AppPrefs) {
     @SuppressLint("MissingPermission")
     fun bondStateOf(address: String): Int? = runCatching { adapter?.getRemoteDevice(address)?.bondState }.getOrNull()
 
+    /**
+     * Whether Android holds a bond with [address]: true / false, or null when it cannot tell (Bluetooth
+     * off, no adapter, a bond in progress). Bluetooth off reports every device unbonded, hence the guard.
+     */
+    @SuppressLint("MissingPermission")
+    fun bondedOrUnknown(address: String): Boolean? {
+        if (runCatching { adapter?.isEnabled }.getOrNull() != true) return null
+        return when (bondStateOf(address)) {
+            BluetoothDevice.BOND_BONDED -> true
+            BluetoothDevice.BOND_NONE -> false
+            else -> null
+        }
+    }
+
     // ---- Broadcast handling ------------------------------------------------------------------
 
     @SuppressLint("MissingPermission")
@@ -213,6 +227,12 @@ class BondManager(context: Context, private val prefs: AppPrefs) {
         Timber.tag(TAG).i("removeBond($address) -> ${r.getOrNull() ?: "failed: ${r.exceptionOrNull()}"}")
         return r.getOrNull() == true
     }
+
+    /** Bonded devices as (address, name) pairs; empty when unavailable. */
+    @SuppressLint("MissingPermission")
+    fun bondedAddresses(): List<Pair<String, String?>> = runCatching {
+        adapter?.bondedDevices.orEmpty().map { it.address to it.name }
+    }.getOrElse { emptyList() }
 
     /** Bonded devices as Android reports them (name, address, type), for the export. */
     @SuppressLint("MissingPermission")

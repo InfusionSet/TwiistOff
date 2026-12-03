@@ -19,7 +19,8 @@ package com.applehat.twiistoff.pump
  *     -> DECLARE_FILL (resetPrime 0x8903, then setStartingCassetteVolume 0x8003; 300 U wire 30 75)
  *     -> PRIME (0x8900; primingStatus 2, primeVolume ramps)
  *     -> STOP_PRIME (0x8901, then primeComplete 0x8902; status 3, pumpState 0x0039)
- *     -> START_BASAL (verify 0x800F; may answer 00 -> write therapy settings -> verify 01 -> 0x8100)
+ *     -> CONFIGURE (write the app's stored settings, all 20, until configurationState = 0x1FFF)
+ *     -> START_BASAL (verify 0x800F must answer 01, then startBasal 0x8100)
  *     -> CANNULA_FILL (optional; 0x820A, stop 0x8202)
  *     -> READY.
  *
@@ -40,6 +41,7 @@ object PairingFlow {
         StepId.DECLARE_FILL,
         StepId.PRIME,
         StepId.STOP_PRIME,
+        StepId.CONFIGURE,
         StepId.START_BASAL,
         StepId.CANNULA_FILL,
         StepId.READY,
@@ -56,6 +58,7 @@ object PairingFlow {
         DECLARE_FILL("Cassette Fill Volume"),
         PRIME("Prime"),
         STOP_PRIME("Stop Prime"),
+        CONFIGURE("Configure pump"),
         START_BASAL("Start Basal"),
         CANNULA_FILL("Fill Cannula (optional)", optional = true),
         READY("Ready"),
@@ -74,6 +77,7 @@ object PairingFlow {
         PRIME(StepId.PRIME),
         STOP_PRIME(StepId.STOP_PRIME),
         PRIME_COMPLETE(StepId.STOP_PRIME),
+        CONFIGURE(StepId.CONFIGURE),
         BASAL(StepId.START_BASAL),
         CANNULA_FILL(StepId.CANNULA_FILL),
         STOP_CANNULA_FILL(StepId.CANNULA_FILL),
@@ -111,6 +115,7 @@ object PairingFlow {
         listOf(StepId.SELF_CHECK),
         listOf(StepId.DECLARE_FILL),
         listOf(StepId.PRIME, StepId.STOP_PRIME),
+        listOf(StepId.CONFIGURE),
         listOf(StepId.START_BASAL),
         listOf(StepId.CANNULA_FILL),
         listOf(StepId.READY),
@@ -186,7 +191,44 @@ object PairingFlow {
         val cannulaFillHandled: Boolean = false,
         /** True when a valid replacement blob is stored/available (for the write-blob gate). */
         val blobAvailable: Boolean = false,
-    )
+        /** `pumpStatus` bytes 86-89 `configurationState`; `0x1FFF` = every setting written. Null until seen. */
+        val configurationState: Long? = null,
+        /** App-tracked: the last verifyTherapySettings answered 01 (true), 00 (false), or none yet (null). */
+        val lastVerifyMatch: Boolean? = null,
+        /** App-tracked: a "Configure pump" run is in progress or ended with failed writes (its summary). */
+        val configureFailures: Int = 0,
+        /**
+         * App-tracked: the operator started a **new-cassette** set-up (or a cassette change). While true the
+         * fill and prime stages need this app's own commands; the old cassette's "prime done" bit is not
+         * taken as done. While false the stages are read from the pump's state, so the wizard resumes
+         * where the pump is after an app restart or a re-arm.
+         */
+        val newCassette: Boolean = false,
+    ) {
+        /** `pumpState` bit `0x0010` prime done. */
+        val primeDoneBit: Boolean get() = pumpStateRaw != null && pumpStateRaw and 0x0010 != 0
+
+        /** `pumpState` bit `0x0008` cassette attached. */
+        val cassetteAttached: Boolean get() = pumpStateRaw != null && pumpStateRaw and 0x0008 != 0
+
+        /** `pumpState` bit `0x0400` cassette-change mode. */
+        val changeMode: Boolean get() = pumpStateRaw != null && pumpStateRaw and 0x0400 != 0
+
+        /** Every setting written (`configurationState` = `0x1FFF`). */
+        val configured: Boolean get() = configurationState == 0x1FFFL
+
+        /** The pump's state says the cassette is filled and primed (only trusted outside a new-cassette set-up). */
+        val pumpSaysPrimed: Boolean get() = !newCassette && primeDoneBit
+
+        /** Fill declared: by this app this session, or (outside a new-cassette set-up) the cassette is primed. */
+        val fillDone: Boolean get() = fillDeclaredUe2 != null || pumpSaysPrimed
+
+        /** Prime started by this app, or the pump says primed. */
+        val primeStartedOrDone: Boolean get() = primingStarted || pumpSaysPrimed || primingStatus in setOf(2, 3, 5)
+
+        /** Prime completed by this app, or the pump says primed. */
+        val primeDone: Boolean get() = primeCompleted || pumpSaysPrimed || (primingStarted && primeDoneBit)
+    }
 
     data class Step(
         val id: StepId,
@@ -260,6 +302,12 @@ object PairingFlow {
     /** `ProtocolStatus.PRIMING_STATUS` indexes that mean the pump is physically priming. */
     private val PRIMING_ACTIVE = setOf(2, 5)
 
+    /** `PrimingStatus` 3 `primingInactiveMinVolumeMet`: stopped with enough volume; prime complete is accepted. */
+    const val PRIMING_MIN_VOLUME_MET = 3
+
+    /** The pump reports 10 U less than the declared fill (300 U declared reads as 290 U). */
+    const val FILL_DISPLAY_OFFSET_UE2 = 1000
+
     fun plan(input: Input): Plan = Plan(
         listOf(
             pairingModeStep(input),
@@ -271,6 +319,7 @@ object PairingFlow {
             declareFillStep(input),
             primeStep(input),
             stopPrimeStep(input),
+            configureStep(input),
             startBasalStep(input),
             cannulaFillStep(input),
             readyStep(input),
@@ -316,8 +365,10 @@ object PairingFlow {
         // Prime has two separate operator-driven sub-steps: stop (0x8901) and, after the operator
         // confirms drops formed, complete (0x8902). Keep their gates distinct.
         if (action == Action.STOP_PRIME) {
+            // A stop is never refused while the pump is priming, whoever started the prime.
             return when {
-                input.primeCompleted -> Gate(true, true, stage, "prime already completed")
+                primingActive(input) && input.armed -> Gate(true, false, stage, "stop the cassette prime now (0x8901)")
+                input.primeDone -> Gate(true, true, stage, "prime already completed")
                 input.primingStopped -> Gate(true, true, stage, "prime already stopped - confirm drops and use prime-complete")
                 !input.primingStarted -> Gate(false, false, stage, "prime has not been started (0x8900)")
                 else -> Gate(true, false, stage, "stop the cassette prime now (0x8901)")
@@ -325,9 +376,30 @@ object PairingFlow {
         }
         if (action == Action.PRIME_COMPLETE) {
             return when {
-                input.primeCompleted -> Gate(true, true, stage, "prime already completed (0x8902)")
-                !input.primingStopped -> Gate(false, false, stage, "stop the prime first (0x8901), then confirm drops formed before primeComplete")
-                else -> Gate(true, false, stage, "operator confirmed drops formed at the cannula - send primeComplete 0x8902")
+                input.primeDone -> Gate(true, true, stage, "prime already completed (0x8902)")
+                primingActive(input) -> Gate(false, false, stage, "the prime is still running - stop it first when drops form")
+                input.primingStatus != PRIMING_MIN_VOLUME_MET ->
+                    Gate(
+                        false, false, stage,
+                        "prime complete is accepted only at priming state 3 (stopped, minimum volume met); the pump reports " +
+                            (input.primingStatus?.let { "state $it (" + com.applehat.twiistoff.protocol.ProtocolStatus.PRIMING_STATUS.getOrElse(it) { "?" } + ")" } ?: "no priming state") +
+                            " - prime more until drops form",
+                    )
+                else -> Gate(true, false, stage, "drops formed at the cannula and the minimum volume is met - send primeComplete 0x8902")
+            }
+        }
+        if (action == Action.CONFIGURE) {
+            return when {
+                !input.armed -> Gate(false, false, stage, "not armed - arm the session first")
+                !input.pumpStatusSeen -> Gate(false, false, stage, "no pump status yet")
+                input.changeMode -> Gate(false, false, stage, "the pump is in cassette-change mode (0x0400); it takes settings again after it restarts")
+                primingActive(input) -> Gate(false, false, stage, "the pump is priming - stop the prime first")
+                else -> Gate(
+                    true,
+                    input.configured && input.lastVerifyMatch == true,
+                    stage,
+                    "writes this app's stored settings (all 20) and re-verifies; allowed whenever armed",
+                )
             }
         }
 
@@ -360,6 +432,12 @@ object PairingFlow {
             } else {
                 Gate(false, false, stage, "not armed - self-check is observed from the sealed status stream")
             }
+        }
+
+        if (action == Action.PRIME && input.armed && input.primingStopped && !input.primeDone &&
+            !primingActive(input) && input.fillDone
+        ) {
+            return Gate(true, false, stage, "prime more: starts the prime again (0x8900); stop it when drops form")
         }
 
         if (state == StepState.DONE) {
@@ -454,7 +532,7 @@ object PairingFlow {
 
     private fun registrationStep(input: Input): Step {
         val state = when {
-            input.registrationAcknowledged -> StepState.DONE
+            input.registrationAcknowledged || input.armed -> StepState.DONE
             !input.connected || !input.bonded -> StepState.TODO
             else -> StepState.NEXT
         }
@@ -464,7 +542,7 @@ object PairingFlow {
             RegistrationState.READ_FAILED -> "Could not read the stored blob (no reply from e5332027 within the timeout). Try Detect again; the pump must be bonded and in its setup/registration connection. If you already registered it, continue."
             RegistrationState.UNKNOWN -> "Registration state not detected yet. Tap Detect (read-only: reads the stored blob on e5332027 and its packet-255 status)."
         }
-        val detail = detected + "\n\n" +
+        val detail = if (input.armed) "Armed with this pump's key, so the pump is registered." else detected + "\n\n" +
             "This step intentionally pauses: choose Skip when the pump is already registered (the normal case for an " +
             "already-paired pump), or register it with the official app first for a fresh pump, then continue. " +
             "Registration happens outside TwiistOff: the vendor issues a signed credential blob and key (LTSS) for " +
@@ -497,125 +575,152 @@ object PairingFlow {
     }
 
     private fun selfCheckStep(input: Input): Step {
+        val passed = (input.selfTestPercent != null && input.selfTestPercent >= 100) ||
+            (input.pumpStateRaw != null && input.pumpStateRaw and 0x0020 != 0)
         val state = when {
             !input.armed -> StepState.TODO
-            input.selfTestPercent != null && input.selfTestPercent >= 100 -> StepState.DONE
+            passed && (input.cassetteAttached || input.pumpStateRaw == null) -> StepState.DONE
             else -> StepState.NEXT
         }
         val detail = when {
             !input.armed -> "Available once the channel is armed and pumpStatus is decoding."
-            input.selfTestPercent != null && input.selfTestPercent >= 100 ->
-                "Self-check complete: pumpStatus byte 15 = 100%% (pumpState 0x%04X).".format(input.pumpStateRaw ?: 0x0029)
+            state == StepState.DONE ->
+                "Cassette attached and the pump's self-test passed (100%%; pumpState 0x%04X).".format(input.pumpStateRaw ?: 0x0029)
             input.selfTestPercent == null ->
-                "Waiting for pumpStatus. The pump runs a pump-driven startup self-test after the " +
-                    "battery/pairing-mode power cycle: byte 15 ramps 10→100% over ~12 s, pumpState is " +
-                    "0x0009 while it runs and 0x0029 when complete. The test is pump-driven (no command is " +
-                    "sent) — TwiistOff only observes this status. " +
-                    "Cassette must be OFF during the test."
+                "Waiting for pumpStatus. Attach the cassette: the pump starts its self-test by itself when it detects " +
+                    "a cassette (it beeps; about 10 s, pumpState 0x0009 while it runs). TwiistOff sends nothing here."
+            input.selfTestPercent < 100 ->
+                "Pump self-test running: ${input.selfTestPercent}%" + (input.pumpStateRaw?.let { " (pumpState 0x%04X)".format(it) } ?: "") +
+                    ". The pump may beep; wait for 100%."
+            input.changeMode ->
+                "The pump is in cassette-change mode (0x0400): it does not self-test a cassette until it restarts. " +
+                    "Use the cassette-change recovery (reset the alarm or change the battery)."
             else ->
-                "Pump self-check running: ${input.selfTestPercent}% (pumpStatus byte 15" +
-                    (if (input.pumpStateRaw == 0x0009) ", pumpState 0x0009" else "") +
-                    "). The pump may beep; wait for 100%. TwiistOff only watches status, it does not drive this stage."
+                "No cassette detected. Attach the cassette firmly: the pump starts its self-test by itself when it " +
+                    "detects one."
         }
-        return Step(StepId.SELF_CHECK, "Pump self-check after pairing", state, detail)
+        return Step(StepId.SELF_CHECK, "Attach the cassette (pump self-test)", state, detail)
     }
 
     private fun declareFillStep(input: Input): Step {
         val state = when {
-            input.fillDeclaredUe2 != null -> StepState.DONE
-            !input.armed || input.selfTestPercent == null || input.selfTestPercent < 100 -> StepState.TODO
+            input.fillDone -> StepState.DONE
+            !input.armed || !selfTestPassed(input) -> StepState.TODO
             else -> StepState.NEXT
         }
         val reported = input.cassetteVolumeUe2?.takeIf { it > 0 }
-            ?.let { " Pump currently reports %.2f U remaining (byte 22-23).".format(it / 100.0) } ?: ""
+            ?.let { " The pump reports %.2f U in the cassette now.".format(it / 100.0) } ?: ""
         val detail = when {
-            input.fillDeclaredUe2 != null -> "Fill declared this session: %.2f U (0x8003).".format(input.fillDeclaredUe2 / 100.0)
-            !input.armed -> "Arm first; fill declaration is a sealed Therapy command."
-            input.selfTestPercent == null || input.selfTestPercent < 100 -> "Wait for the self-check before declaring a fill."
+            input.fillDeclaredUe2 != null ->
+                "Fill declared: %.2f U (0x8003). The pump shows %.2f U: it reports 10 U less than the declared fill.".format(
+                    input.fillDeclaredUe2 / 100.0,
+                    (input.fillDeclaredUe2 - FILL_DISPLAY_OFFSET_UE2).coerceAtLeast(0) / 100.0,
+                )
+            input.fillDone -> "The pump reports this cassette filled and primed." + reported
+            !input.armed -> "Arm first; the fill declaration is a sealed therapy command."
+            !selfTestPassed(input) -> "Attach the cassette and wait for the self-test first."
             else ->
-                "NEW CARTRIDGE SETUP: attach the new cassette, scan its GS1 label (app-side only — no pump " +
-                    "command carries it) and pick the fill volume. TwiistOff then sends resetPrime 0x8903 and " +
-                    "setStartingCassetteVolume 0x8003 in one step (300 U = wire 30 75 = 0x7530 = 30,000 " +
-                    "hundredths); 0x8002 reconciles an existing declaration by a delta. Confirmation: the next " +
-                    "status shows the reservoir jump (observed 240.78→290.00 U), cassetteAge→0 and " +
-                    "insulinRemaining→96%%." + reported
+                "Fill the cassette, then declare how much you put in (default 300 U). TwiistOff sends resetPrime 0x8903 " +
+                    "then setStartingCassetteVolume 0x8003 (300 U = wire 30 75). The pump cannot measure the fill: it " +
+                    "counts down from this number, and it shows 10 U less than you declare (300 U shows as 290 U)." + reported
         }
-        return Step(StepId.DECLARE_FILL, "Cassette Fill Volume", state, detail)
+        return Step(StepId.DECLARE_FILL, "Fill: declare the cassette volume", state, detail)
     }
 
     private fun primingActive(input: Input): Boolean = input.primingStatus in PRIMING_ACTIVE
 
+    private fun selfTestPassed(input: Input): Boolean =
+        (input.selfTestPercent != null && input.selfTestPercent >= 100) || (input.pumpStateRaw != null && input.pumpStateRaw and 0x0020 != 0)
+
     private fun primeStep(input: Input): Step {
         val state = when {
-            input.primingStarted -> StepState.DONE
-            !input.armed || input.fillDeclaredUe2 == null -> StepState.TODO
+            input.primeStartedOrDone -> StepState.DONE
+            !input.armed || !input.fillDone -> StepState.TODO
             else -> StepState.NEXT
         }
-        val live = input.primeVolumeUe2?.let { " Delivered so far: %.2f U (pumpStatus bytes 80-81).".format(it / 100.0) } ?: ""
+        val live = input.primeVolumeUe2?.let { " Primed so far: %.2f U.".format(it / 100.0) } ?: ""
         val detail = when {
-            input.primingStarted ->
-                "Priming now (0x8900). Watch the volume tick up; tap Stop Prime when enough has been delivered " +
-                    "(typical runs delivered ~7 U / 2.6 U, one pump quantum per status interval). " +
-                    "pumpStatus byte 79 = 2 while running." + live
+            input.pumpSaysPrimed && !input.primingStarted -> "The pump reports this cassette primed (pumpState 0x0010)."
+            input.primeStartedOrDone ->
+                "Priming (0x8900): watch the tubing and the volume; press DROPS - STOP as soon as drops form at the " +
+                    "cannula end." + live
             !input.armed -> "Arm first."
-            input.fillDeclaredUe2 == null -> "Declare the fill before priming."
+            !input.fillDone -> "Declare the fill before priming."
             else ->
-                "Tap START PRIME when the tubing is ready. startCassettePrime 0x8900 runs until YOU stop it, so " +
-                    "the next screen gives you the live volume and the Stop Prime button. The pump may run its " +
-                    "prime at a fixed rate; not yet bench-verified from TwiistOff."
+                "Hold the tubing end over a tissue, then Start prime (startCassettePrime 0x8900). The prime runs until you stop it (about 0.35 U " +
+                    "per second); the next step shows the live volume and the DROPS - STOP button."
         }
-        return Step(StepId.PRIME, "Start Prime", state, detail)
+        return Step(StepId.PRIME, "Prime", state, detail)
     }
 
     private fun stopPrimeStep(input: Input): Step {
         val state = when {
-            input.primeCompleted -> StepState.DONE
-            input.primingStarted -> StepState.NEXT
+            input.primeDone -> StepState.DONE
+            input.primeStartedOrDone -> StepState.NEXT
             else -> StepState.TODO
         }
         val detail = when {
-            input.primeCompleted ->
-                "Prime stopped (0x8901) and completed (0x8902) after you confirmed drops formed. pumpStatus byte " +
-                    "79 went 3 then idle; pumpState 0x0039."
-            !input.primingStarted -> "Start Prime first."
-            !input.primingStopped ->
-                "Tap Stop Prime when enough has been delivered (stopPrime 0x8901). The pump stops priming; the " +
-                    "next screen asks you to confirm you saw drops form at the cannula before sending primeComplete."
-            else ->
-                "DID YOU SEE DROPS FORM AT THE CANNULA? Yes -> tap Prime complete (primeComplete 0x8902). " +
-                    "No -> prime again from the previous screen; " +
-                    "do not send primeComplete."
+            input.primeDone -> "Prime complete (0x8902): pumpState carries prime done (0x0010)."
+            !input.primeStartedOrDone -> "Start the prime first."
+            primingActive(input) ->
+                "Press DROPS - STOP when drops form at the cannula end (stopPrime 0x8901)." +
+                    (input.primeVolumeUe2?.let { " Primed so far: %.2f U.".format(it / 100.0) } ?: "")
+            input.primingStatus == PRIMING_MIN_VOLUME_MET ->
+                "Stopped with the minimum volume met (priming state 3). Did drops form at the cannula end? Yes: " +
+                    "Prime complete (0x8902). No: Prime more."
+            input.primingStatus == 1 ->
+                "Stopped before the pump's minimum prime volume (priming state 1). Prime more; Prime complete " +
+                    "is accepted only at priming state 3."
+            else -> "Prime stopped. Prime more, or confirm Prime complete once the pump reports priming state 3."
         }
-        return Step(StepId.STOP_PRIME, "Stop Prime", state, detail)
+        return Step(StepId.STOP_PRIME, "Drops - stop, then prime complete", state, detail)
+    }
+
+    private fun configureStep(input: Input): Step {
+        val state = when {
+            input.configured && input.lastVerifyMatch != false && input.configureFailures == 0 -> StepState.DONE
+            !input.armed || !input.pumpStatusSeen -> StepState.TODO
+            input.changeMode -> StepState.BLOCKED
+            else -> StepState.NEXT
+        }
+        val cfg = input.configurationState?.let { "configurationState 0x%04X".format(it) } ?: "configurationState not reported yet"
+        val detail = when {
+            state == StepState.DONE ->
+                "Configured ($cfg)" + if (input.lastVerifyMatch == true) "; verify answered 01 (the pump holds this app's settings)." else "."
+            !input.armed || !input.pumpStatusSeen -> "Arm first and wait for the pump status."
+            input.changeMode -> "The pump is in cassette-change mode; it takes settings after it restarts."
+            input.configured && input.lastVerifyMatch == false ->
+                "The pump is configured ($cfg) but verify answered 00: its settings differ from this app's. Rewrite " +
+                    "this app's settings to the pump (Configure), or import the settings this pump was configured with."
+            input.configureFailures > 0 ->
+                "The last Configure had ${input.configureFailures} refused write(s). Fix the value(s) and Configure again."
+            else ->
+                "The pump is not configured ($cfg). Configure writes this app's stored settings, all 20, in order, " +
+                    "then re-verifies. Pairing mode clears the pump's settings, so this runs after every pairing."
+        }
+        return Step(StepId.CONFIGURE, "Configure pump", state, detail)
     }
 
     private fun startBasalStep(input: Input): Step {
         val delivering = (input.basalRateUe2 ?: 0) > 0
-        val primeDone = input.primeCompleted
         val state = when {
             input.basalStartSent || delivering -> StepState.DONE
-            !input.armed || !primeDone -> StepState.TODO
+            !input.armed || !input.primeDone -> StepState.TODO
+            !input.configured || input.lastVerifyMatch == false -> StepState.TODO
             else -> StepState.NEXT
         }
         val detail = when {
             input.basalStartSent || delivering ->
-                "Basal started" + (input.basalRateUe2?.let { " (pumpStatus bytes 42-43: %.2f U/h)".format(it / 100.0) } ?: "") +
+                "Basal running" + (input.basalRateUe2?.let { " (%.2f U/h)".format(it / 100.0) } ?: "") +
                     (input.pumpStateRaw?.let { "; pumpState 0x%04X".format(it) } ?: "") + "."
             !input.armed -> "Arm first."
-            !primeDone -> "Stop and complete the prime before starting basal."
-            input.therapyVerifyMismatch ->
-                "verifyTherapySettings 0x800F answered 00 — the pump's stored therapy settings do NOT match this " +
-                    "app's record, so startBasal would be refused. Do not dead-end: open the Settings flow, write " +
-                    "the therapy settings (basal pattern 0x8019 and the rest of the 42-byte record), confirm them, " +
-                    "then retry here — the button verifies again automatically. (TwiistOff guides you to Settings " +
-                    "rather than pushing the whole config automatically.)"
+            !input.primeDone -> "Complete the prime first."
+            !input.configured || input.lastVerifyMatch == false -> "Configure the pump first."
             else ->
-                "Tap Start Basal (verify first): verifyTherapySettings 0x800F must answer 01 for this app's 42-byte " +
-                    "record, then startBasal 0x8100 sends the same record. If the verify answers 00 the next screen " +
-                    "explains the Settings detour instead of failing silently. Observe basalRate bytes 42-43 > 0 and " +
-                    "pumpState→0x007B. Delivery-affecting: bench/saline only."
+                "Verify (0x800F must answer 01) and start basal (0x8100) at the rate you choose: the app writes that " +
+                    "rate as the basal pattern first when it differs. Delivery-affecting: bench, saline only."
         }
-        return Step(StepId.START_BASAL, "Start Basal", state, detail)
+        return Step(StepId.START_BASAL, "Verify and start basal", state, detail)
     }
 
     private fun cannulaFillStep(input: Input): Step {
@@ -624,10 +729,9 @@ object PairingFlow {
             StepId.CANNULA_FILL,
             "Fill Cannula (optional)",
             state,
-            "Optional (after basal): the app sends setCassetteChangeReminder 0x8017 then startCannulaFill " +
-                "0x820A (0.70 U = token + 46 00 + reason 00); stop with stopCannulaFillBolus 0x8202 " +
-                "(the stop is not bench-verified). Skip on the bench if no " +
-                "cannula/set is attached.",
+            "Optional (after basal): fill the cannula of a newly inserted infusion set with startCannulaFill " +
+                "0x820A (0.70 U = wire 46 00, reason 00); stop with stopCannulaFillBolus 0x8202. Skip it on the " +
+                "bench when no set is attached.",
             optional = true,
         )
     }
@@ -639,8 +743,8 @@ object PairingFlow {
             "Ready",
             if (done) StepState.DONE else StepState.TODO,
             if (done) {
-                "Setup complete: bonded, armed, self-checked, fill declared, priming completed and basal started. " +
-                    "Review the summary and Finish (disconnect); never leave a session armed."
+                "Set-up complete: cassette attached and self-tested, filled, primed, pump configured and basal running. " +
+                    "Confirm the rate in the next status."
             } else {
                 "Available once basal is running."
             },

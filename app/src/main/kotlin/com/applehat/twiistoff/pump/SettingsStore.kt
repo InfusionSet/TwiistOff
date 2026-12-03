@@ -1,136 +1,123 @@
 package com.applehat.twiistoff.pump
 
 import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Persisted therapy settings (the scalar parts the app can write and verify).
+ * The app's persisted therapy settings: the one copy of what the pump should hold.
  *
- * Defaults are a set of values the pump accepted on the bench on 2026-11-28
- * (`verifyTherapySettings` → 01). Once the user saves a value here it becomes the app's
- * record, and that record is what `verifyTherapySettings` (0x800F) is compared against.
+ * The pump cannot read its settings back, so this record is the only copy. It is what "Configure
+ * pump" writes, what each setting editor writes, and what `verifyTherapySettings` (0x800F) is compared
+ * against. Values are never reset when the app restarts or the pump reconnects; [PumpSettings.DEFAULTS]
+ * apply only to a value that was never set. Move the record between phones with [exportJson] /
+ * [importJson].
  *
- * Units on the wire are hundredths: U/h x100, U x100, mg/dL x100.
+ * [unwritten] lists the settings changed in the app since they were last written to the pump (an
+ * import, a preset, or an edit whose write failed); the Settings page offers to write them.
  */
 class SettingsStore(context: Context) {
 
     private val prefs = context.getSharedPreferences("pump_settings", Context.MODE_PRIVATE)
 
-    data class Scalars(
-        val maxBasalUe2: Int = 2200,      // 22.00 U/h
-        val maxBolusUe2: Int = 600,       // 6.00 U
-        val safetyLimitE2: Int = 7900,    // 79.0 mg/dL
-        val preMealLowE2: Int = 8000,     // 80.0
-        val preMealHighE2: Int = 8000,
-        val workoutLowE2: Int = 12000,    // 120.0
-        val workoutHighE2: Int = 14000,   // 140.0
-        val insulinModel: Int = 1,
-    )
+    private val _state = MutableStateFlow(load())
+    val state: StateFlow<PumpSettings> = _state.asStateFlow()
 
-    fun scalars(): Scalars = Scalars(
-        maxBasalUe2 = prefs.getInt("maxBasalUe2", 2200),
-        maxBolusUe2 = prefs.getInt("maxBolusUe2", 600),
-        safetyLimitE2 = prefs.getInt("safetyLimitE2", 7900),
-        preMealLowE2 = prefs.getInt("preMealLowE2", 8000),
-        preMealHighE2 = prefs.getInt("preMealHighE2", 8000),
-        workoutLowE2 = prefs.getInt("workoutLowE2", 12000),
-        workoutHighE2 = prefs.getInt("workoutHighE2", 14000),
-        insulinModel = prefs.getInt("insulinModel", 1),
-    )
+    private val _unwritten = MutableStateFlow(loadUnwritten())
+    val unwritten: StateFlow<Set<PumpSettings.Setting>> = _unwritten.asStateFlow()
+
+    fun current(): PumpSettings = _state.value
+
+    /** True once this app has saved a record (so a max bolus shown is the app's own, not a default). */
+    fun everSaved(): Boolean = prefs.contains(KEY_RECORD) || prefs.contains("maxBolusUe2")
+
+    /** Kept for the Deliver page: whether the max bolus came from a saved record. */
+    fun maxBolusConfigured(): Boolean = everSaved()
 
     /**
-     * Whether this app has ever written a max-bolus value (so the UI can say "what this app last
-     * wrote" honestly, versus falling back to a labelled safety cap). [save] persists the whole
-     * scalar record, so this becomes true once any settings save has happened.
+     * Replace the record. Settings whose encoded value changed are added to [unwritten] unless
+     * [writtenToPump] says the caller has just written them.
      */
-    fun maxBolusConfigured(): Boolean = prefs.contains("maxBolusUe2")
-
-    fun save(s: Scalars) {
-        prefs.edit()
-            .putInt("maxBasalUe2", s.maxBasalUe2)
-            .putInt("maxBolusUe2", s.maxBolusUe2)
-            .putInt("safetyLimitE2", s.safetyLimitE2)
-            .putInt("preMealLowE2", s.preMealLowE2)
-            .putInt("preMealHighE2", s.preMealHighE2)
-            .putInt("workoutLowE2", s.workoutLowE2)
-            .putInt("workoutHighE2", s.workoutHighE2)
-            .putInt("insulinModel", s.insulinModel)
-            .apply()
+    @Synchronized
+    fun replace(next: PumpSettings, writtenToPump: Set<PumpSettings.Setting> = emptySet()): Set<PumpSettings.Setting> {
+        val changed = changedSettings(_state.value, next)
+        _state.value = next
+        prefs.edit().putString(KEY_RECORD, next.toJson()).apply()
+        setUnwritten((_unwritten.value + changed) - writtenToPump)
+        return changed
     }
 
-    /** Build the full settings record from the persisted scalars and patterns. */
-    fun values(): TherapySettings.Values {
-        val s = scalars()
-        return TherapySettings.Values(
-            basal = loadPattern("basal", 200),
-            isf = loadPattern("isf", 0x0708),
-            carbs = loadPattern("carbs", 0x001F),
-            targetSleep = loadPattern("targetSleep", 0x2710, first = 0x2328),
-            targetActive = loadPattern("targetActive", 0x2710, first = 0x2328),
-            deliveryLimits = le16(s.maxBasalUe2) + le16(s.maxBolusUe2),
-            loopConfig = le16(s.safetyLimitE2) + le16(s.preMealLowE2) + le16(s.preMealHighE2) +
-                le16(s.workoutLowE2) + le16(s.workoutHighE2),
-            insulinModel = s.insulinModel.toByte(),
+    /** The pump accepted [setting]'s current value. */
+    @Synchronized
+    fun markWritten(setting: PumpSettings.Setting) = setUnwritten(_unwritten.value - setting)
+
+    /** The pump accepted every setting (a complete configure). */
+    @Synchronized
+    fun markAllWritten() = setUnwritten(emptySet())
+
+    fun exportJson(): String = current().toJson()
+
+    /** Import an export; every setting becomes "not written yet" until it is written to the pump. */
+    fun importJson(text: String): Result<PumpSettings> =
+        PumpSettings.fromJson(text, current()).onSuccess { imported ->
+            replace(imported)
+            setUnwritten(PumpSettings.Setting.entries.toSet())
+        }
+
+    private fun setUnwritten(set: Set<PumpSettings.Setting>) {
+        _unwritten.value = set
+        prefs.edit().putString(KEY_UNWRITTEN, set.joinToString(",") { it.name }).apply()
+    }
+
+    private fun loadUnwritten(): Set<PumpSettings.Setting> =
+        prefs.getString(KEY_UNWRITTEN, null).orEmpty().split(",")
+            .mapNotNull { name -> PumpSettings.Setting.entries.firstOrNull { it.name == name } }
+            .toSet()
+
+    private fun load(): PumpSettings {
+        prefs.getString(KEY_RECORD, null)?.let { json ->
+            PumpSettings.fromJson(json).getOrNull()?.let { return it }
+        }
+        return legacy()
+    }
+
+    /**
+     * Records saved by earlier app versions kept a few scalars and patterns under separate keys. Read
+     * them (only the keys that exist), keeping [PumpSettings.DEFAULTS] for everything else.
+     */
+    private fun legacy(): PumpSettings {
+        val d = PumpSettings.DEFAULTS
+        fun int(k: String, def: Int) = if (prefs.contains(k)) prefs.getInt(k, def) else def
+        fun pattern(k: String, def: List<Int>): List<Int> {
+            val raw = prefs.getString("p_$k", null) ?: return def
+            val parts = raw.split(",").mapNotNull { it.trim().toIntOrNull()?.and(0xFFFF) }
+            return if (parts.size == PumpSettings.SLOTS) parts else def
+        }
+        val s = d.copy(
+            maxBasalUe2 = int("maxBasalUe2", d.maxBasalUe2),
+            maxBolusUe2 = int("maxBolusUe2", d.maxBolusUe2),
+            safetyLimitE2 = int("safetyLimitE2", d.safetyLimitE2),
+            preMealLowE2 = int("preMealLowE2", d.preMealLowE2),
+            preMealHighE2 = int("preMealHighE2", d.preMealHighE2),
+            workoutLowE2 = int("workoutLowE2", d.workoutLowE2),
+            workoutHighE2 = int("workoutHighE2", d.workoutHighE2),
+            insulinModel = int("insulinModel", d.insulinModel),
+            basal = pattern("basal", d.basal),
+            isf = pattern("isf", d.isf),
+            carbRatio = pattern("carbs", d.carbRatio),
+            targetLow = pattern("targetSleep", d.targetLow),
+            targetHigh = pattern("targetActive", d.targetHigh),
         )
+        return if (s.problems().isEmpty()) s else d
     }
 
-    /** 48-slot pattern, persisted as a comma-separated list of u16 values. */
-    fun loadPattern(key: String, default: Int, first: Int? = null): ShortArray {
-        val raw = prefs.getString("p_$key", null)
-        val values = ShortArray(48) { i -> if (i == 0 && first != null) first.toShort() else default.toShort() }
-        if (raw.isNullOrBlank()) return values
-        val parts = raw.split(",")
-        for (i in 0 until minOf(48, parts.size)) {
-            parts[i].toIntOrNull()?.let { values[i] = it.toShort() }
-        }
-        return values
+    companion object {
+        private const val KEY_RECORD = "record_v1"
+        private const val KEY_UNWRITTEN = "unwritten_v1"
+
+        /** Settings whose wire value differs between two records. */
+        fun changedSettings(a: PumpSettings, b: PumpSettings): Set<PumpSettings.Setting> =
+            PumpSettings.Setting.entries.filter { !a.encode(it).contentEquals(b.encode(it)) }.toSet()
     }
-
-    fun savePattern(key: String, values: ShortArray) {
-        prefs.edit().putString("p_$key", values.joinToString(",") { it.toInt().toString() }).apply()
-    }
-
-    /** Wire payload for a pattern write, matching the app's trailer layouts. */
-    fun patternPayload(kind: PatternKind): ByteArray {
-        val v = values()
-        val s = scalars()
-        return when (kind) {
-            // 0x8019: values48 || maxBasalRate(u16) || crc16(values48)
-            PatternKind.Basal -> bytesOf(v.basal) + le16(s.maxBasalUe2) + le16(TherapySettings.crc16Mcrf4xx(bytesOf(v.basal)))
-            // 0x801B: values48 || crc16(values48)
-            PatternKind.Isf -> bytesOf(v.isf) + le16(TherapySettings.crc16Mcrf4xx(bytesOf(v.isf)))
-            // 0x801D: values48 || crc16(values48) || maxBasalRate(u16)
-            PatternKind.Carb -> bytesOf(v.carbs) + le16(TherapySettings.crc16Mcrf4xx(bytesOf(v.carbs))) + le16(s.maxBasalUe2)
-            // 0x800D: lower48 || crc || upper48 || crc
-            PatternKind.Targets -> bytesOf(v.targetSleep) + le16(TherapySettings.crc16Mcrf4xx(bytesOf(v.targetSleep))) +
-                bytesOf(v.targetActive) + le16(TherapySettings.crc16Mcrf4xx(bytesOf(v.targetActive)))
-        }
-    }
-
-    enum class PatternKind(val opcode: Int, val label: String, val unit: String, val key: String) {
-        Basal(0x8019, "Basal pattern", "U/h", "basal"),
-        Isf(0x801B, "Insulin sensitivity", "mg/dL/U", "isf"),
-        Carb(0x801D, "Carb ratio", "g/U", "carbs"),
-        Targets(0x800D, "Glucose targets", "mg/dL", "targetSleep"),
-    }
-
-    private fun bytesOf(v: ShortArray): ByteArray {
-        val out = ByteArray(v.size * 2)
-        v.forEachIndexed { i, s ->
-            out[i * 2] = (s.toInt() and 0xFF).toByte()
-            out[i * 2 + 1] = ((s.toInt() shr 8) and 0xFF).toByte()
-        }
-        return out
-    }
-
-    /** Wire payloads for the three scalar writes. */
-    fun deliveryLimitsPayload(): ByteArray =
-        le16(scalars().maxBasalUe2) + le16(scalars().maxBolusUe2)
-
-    fun loopConfigPayload(): ByteArray {
-        val s = scalars()
-        return le16(s.safetyLimitE2) + le16(s.preMealLowE2) + le16(s.preMealHighE2) +
-            le16(s.workoutLowE2) + le16(s.workoutHighE2)
-    }
-
-    private fun le16(v: Int) = byteArrayOf((v and 0xFF).toByte(), ((v shr 8) and 0xFF).toByte())
 }

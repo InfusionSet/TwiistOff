@@ -19,6 +19,10 @@
 
 - Nordic radio, BLE 5.x. Link upgrades to LE 2M, DLE, ~30 ms connection interval.
 - **ATT MTU 247 is required.** Without it the arm write is ignored and the pump never streams.
+- **Exchange the MTU once per connection.** The pump rejects a second MTU request on the same link with GATT
+  status 4 (`GATT_INVALID_PDU`), and the link stays at the MTU already agreed. Android 12 and later answer a
+  repeat request locally, so it never reaches the pump; Android 11 and earlier send it. Treat a rejected repeat
+  request as success when the link is already at 247.
 - Pairing: **LE Secure Connections, Passkey Entry, Bonding + MITM**. The 6-digit PIN printed on
   the pump label is the BLE passkey. Encryption starts ~8 seconds after connect. After that,
   ATT on the air is ciphertext to a passive sniffer; a bonded peer (TwiistOff, or your own
@@ -36,11 +40,11 @@ the form `e533XXXX-977c-11e5-a837-0800200c9a66`.
 
 | Suffix | Properties | Role (as used by TwiistOff) |
 |--------|------------|-----------------------------|
-| `e5332001` | read / indicate | RIS block: five u16 LE `risMessagesMajor, risMessagesMinor, risEventsMajor, risEventsMinor, pumpOperatingMode` (this unit: 13.76 / 14.32 / mode 1 = full app; mode 0 = bootloader). Re-indicated at a reboot and ~0.2 s before a cassette-detach status |
+| `e5332001` | read / indicate | RIS block: five u16 LE `risMessagesMajor, risMessagesMinor, risEventsMajor, risEventsMinor, pumpOperatingMode` (this unit: 13.76 / 14.32 / mode 1 = full app; mode 0 = bootloader). Re-indicated at a reboot and ~0.2 s before a cassette-detach status. TwiistOff reads it after every arm and gates firmware-dependent commands on it ([Command catalogue](commands.md#firmware-gates)) |
 | `e5332018` | write (no response) | **command channel** — every sealed frame is written here |
 | `e533201c` | notify | **pump → app channel** — sealed frames from the pump |
 | `e5332022` | write / notify | unused by TwiistOff; purpose ⛔ **TBD** |
-| `e5332023` | read / write / notify | **session material**: 16-byte salt + u32 start sequence; write `0x01` to arm. A **notification** here (20 bytes) means the pump has **re-keyed the session** (seen at every reboot) — see §2.1 |
+| `e5332023` | read / write / notify | **session material**: 16-byte salt + u32 start sequence; write `0x01` to arm. A **notification** here (20 bytes) mid-session means the pump has **re-keyed the session** (seen at every reboot): hold therapy and re-arm — see §2.1 |
 | `e5332024` | read | **session salt** (16 bytes, rotates per connection) |
 | `e5332025` | write / notify | RPC channel. TwiistOff never writes it, but the pump pushes sealed frames here unprompted (a burst after `startBasal`, a stream while basal runs); contents ⛔ **TBD** (undecoded) |
 | `e5332026` | read | constant 32-byte value |
@@ -90,7 +94,7 @@ Authentication* and triggers bonding.
 ### Bonding in TwiistOff
 
 See [Pairing and setup](../using/pairing-and-setup.md) for the complete pairing/re-pairing procedure (including what still
-requires the official app) and [Bonding and export](../using/bonding-and-export.md) for the bond
+requires the vendor's app) and [Bonding and export](../using/bonding-and-export.md) for the bond
 mechanics in detail. Summary: **Connect** tab → Scan → tap the serial → Bond (or Advanced → GATT
 explorer → Subscribe all) → enter the label PIN; then arm with the LTSS on the same page (or
 `POST /pump/arm` over the bridge). The Connect page and `GET /setup` share one state machine
@@ -147,8 +151,73 @@ Measured on the bench 2026-12-02 (✅ Verified).
   re-arm on the same link → prove the command path with a read-only `getLogRecord` → only then send
   therapy commands.
 
-**TwiistOff today:** detects the reboot from the status stream (`seq` restart or `resetCount` change, fed
-before the rebooted status is published), re-arms automatically on the same link with the stored LTSS,
-sends one read-only log read, and refuses therapy commands until that read is answered
-(`commandPath` `REBOOTED → REARMING → UNPROVEN_AFTER_REARM → PROVEN`). It does **not** yet use the
-`e5332023` notification itself as the trigger (it records it only).
+**An `e5332023` notification mid-session means the pump re-keyed the session.** Commands sealed with
+the old session material go unanswered from then on, so hold therapy at once and re-arm on the same
+link before the next command; do not wait for the status `seq` restart.
+
+The arm handshake itself reads and writes `e5332023`, so a driver must not mistake its own arm for a
+re-key. TwiistOff treats a notification there as a re-key only when **all** of these hold
+(`RekeyRule` in `pump/PumpReadiness.kt`):
+
+- the session is armed, no arm or re-arm is running, and the command path is not already held for a
+  re-arm;
+- at least 3 s have passed since the last arm finished;
+- the notification carries the full 20 bytes;
+- its 20 bytes differ from the session material the last arm read.
+
+**TwiistOff:** on a re-key notification, or on a status `seq` restart / `resetCount` change (fed before
+the restarted status is published), it holds therapy commands, re-arms automatically on the same link
+with the stored LTSS, reads the `e5332001` version block again, sends one read-only log read, and
+refuses therapy commands until that read is answered (`commandPath` `REBOOTED → REARMING →
+UNPROVEN_AFTER_REARM → PROVEN`). When the automatic re-arm fails, **Re-arm with the stored key** (Pump
+tools, the Pump restarted wizard) or `POST /pump/rearm` re-arms on the existing link by hand.
+
+### 2.2 Reconnecting after the app restarts
+
+The pump keeps running its therapy (basal, a temp basal, an alarm state) while the controlling app is
+closed, updated or restarted; only the link and the session end. A driver that remembers its pump can
+bring the session back without the user, as pure link set-up:
+
+1. **Connect to the bonded device.** After bonding, the phone's Bluetooth stack holds the pump's
+   identity address and resolves its rotating advertising address, so a direct connect to the bonded
+   address works. Scan only if that fails, and then accept only a pump advertising the remembered
+   name, never the first pump in range.
+2. **Wait for GATT service discovery** before arming: arming reads `e5332024` and `e5332023` by UUID,
+   and discovery finishes a few tens of milliseconds after the link reports connected.
+3. **Arm** as in §2 with the stored LTSS (one MTU request, the sealed-status proof).
+4. **Observe** the first `pumpStatus` and read readiness from it. Send nothing that changes delivery or
+   settings; `verifyTherapySettings` (read-only) answers whether the pump still holds the app's
+   settings.
+
+Measured 2026-12-03 on Android 11, with basal running at 2.00 U/h: after an app update (`adb install
+-r`) and after a force-stop, the relaunched app connected to the bonded address, armed and read
+`CAN DELIVER; delivering basal 2.00 U/h` within about 10 s of starting, and verify answered `01`. The
+first connect after the process starts recycles the inherited link (§2) on the way. If the pump has
+stopped advertising after a longer gap (§1), the connect fails until its advertising window is opened
+again.
+
+**TwiistOff:** `AutoReconnect` (`pump/AutoReconnect.kt`) runs these steps through `SetupRunner` at app
+start-up when a pump is remembered and a key is stored, and on demand (**Reconnect** on Connect,
+`POST /setup/reconnect`). The pump's address and name are remembered on every successful arm. One
+attempt, then waits of 20 s, 60 s and 180 s, and it stops after four attempts with the reason shown. An
+unconfigured or unprimed pump is handed over to the cassette set-up wizard. Pairing and setup
+[§8.3](../using/pairing-and-setup.md#83-reconnecting-after-an-app-restart) has the user's view.
+
+**When the stored session no longer fits.** Some failures are not retried, because no retry fixes them,
+and an app that keeps reconnecting would fight a fresh pairing:
+
+- Android holds no bond with the pump (check the bond state before connecting, with Bluetooth on: with
+  Bluetooth off every device reads as unbonded), or the pump sends a pairing request on connect (pairing
+  mode, reset, or bonded to another phone).
+- A GATT read or write fails with *insufficient authentication* or *insufficient encryption*.
+- The arm handshake gets no `pumpStatus` sealed with the new session keys on two consecutive attempts
+  (the pump does not hold this LTSS). A single miss is treated as transient, since a link still serving
+  a previous session gives the same symptom once.
+
+Out of range, a connect timeout, slow discovery, a link drop or a late first status are transient and
+follow the back-off.
+
+**TwiistOff:** on an invalid state the run stops with phase `STOPPED_INVALID`, turns the start-up
+reconnect off with the reason (shown in a banner with **Turn back on**, and as `reconnect.offReason`
+over REST), declines a pending pairing request and drops the link it made. Out-of-range failures never
+change the setting.

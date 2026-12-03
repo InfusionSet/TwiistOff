@@ -177,7 +177,7 @@ idle, armed bench pump** (example values; yours vary):
 | `basalRateUe2` | `0` | hundredths of U/h — 0 before basal is started |
 | `cassetteVolumeUe2` | `28815` | hundredths of U remaining (= **288.15 U**) |
 | `battery` | `91` | percent |
-| `closedLoopEnabled` | `false` | **must be false on the bench** — never command a loop-enabled pump. (Derived from status byte 44 = 0; that reading is not yet confirmed on the bench, so also keep the loop setting written off.) |
+| `closedLoopEnabled` | `false` | **must be false on the bench** — never command a loop-enabled pump. (Status byte 44 = 0 means the loop is on; the pump then doses by itself, even with no CGM.) |
 | `tempBasalActive` | `false` | no temp basal running |
 | `token` (/pump/state) | `0x615c` | **current therapy number**, from `pumpStatus[12:13]` — the prefix for token commands. After an **accepted** setup/therapy command the response tail is the valid next number; a **bolus** response ends with the bolus id (next number = bytes 2–3); after a **NACK** use NACK bytes 4–5 (every refusal rotates it). TwiistOff tracks all three. |
 | `commandPath` (/pump/state) | `PROVEN` | the command path answered since the last arm/reboot; anything else holds therapy commands |

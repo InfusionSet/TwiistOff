@@ -184,4 +184,19 @@ class PumpReadinessTest {
         assertTrue(PumpReadiness.resolveArmLtss("", "1234").isFailure)
         assertTrue(PumpReadiness.resolveArmLtss("xyz", ltssB).isFailure)
     }
+
+    @Test
+    fun `an unconfigured pump cannot deliver and says Configure`() {
+        val r = PumpReadiness.evaluate(state().copy(configurationState = 0L))
+        assertFalse(r.canDeliver)
+        assertTrue(r.verdict, r.blockers.any { it.contains("not configured") && it.contains("Configure") })
+        assertTrue(PumpReadiness.evaluate(state().copy(configurationState = 0x1FFFL)).canDeliver)
+    }
+
+    @Test
+    fun `a zero temp basal is not called basal stopped`() {
+        val r = PumpReadiness.evaluate(state(basal = 0).copy(tempBasalActive = true, tempBasalDurationRemainingMin = 42))
+        assertTrue(r.verdict, r.verdict.contains("zero temp basal running, 42 min left"))
+        assertFalse(r.verdict.contains("startBasal"))
+    }
 }

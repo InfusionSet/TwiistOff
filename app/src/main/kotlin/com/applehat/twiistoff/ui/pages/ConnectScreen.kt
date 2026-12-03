@@ -94,10 +94,13 @@ fun ConnectScreen(vm: MainViewModel) {
     ) {
         Text("Connect", style = MaterialTheme.typography.headlineSmall)
         Text(
-            "Each block unlocks the next. Work top to bottom; the pump must be physically reset into " +
+            "Each block unlocks the next. Work top to bottom. For a first pairing the pump must be physically reset into " +
                 "pairing mode (cassette off, battery out/in) before it will advertise.",
             style = MaterialTheme.typography.bodySmall,
         )
+
+        // 0 — PREVIOUS SESSION: the automatic reconnect + re-arm of the remembered pump.
+        ReconnectPanel(vm)
 
         // 1 — SCAN
         ConnectBlock(

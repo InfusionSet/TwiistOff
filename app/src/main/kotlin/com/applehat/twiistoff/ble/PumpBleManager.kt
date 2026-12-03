@@ -261,7 +261,7 @@ class PumpBleManager(context: Context) {
      *
      * @return true when the link reached CONNECTED.
      */
-    suspend fun connectAndAwait(address: String, timeoutMs: Long = 15_000): Boolean {
+    suspend fun connectAndAwait(address: String, timeoutMs: Long = 15_000, preferName: String? = null): Boolean {
         if (!linkGenerationValidated) {
             Timber.tag(TAG).i("first connect after process start: recycling any inherited BLE link")
             connect(address)
@@ -275,7 +275,7 @@ class PumpBleManager(context: Context) {
         if (awaitConnected(timeoutMs)) return true
         // A link drop can rotate the pump's resolvable private address. Resolve it by scanning once
         // and try the address it advertises now, instead of failing on the stale one.
-        val resolved = findPumpAddress(8_000)
+        val resolved = findPumpAddress(8_000, preferName)
         if (resolved != null && resolved != address) {
             Timber.tag(TAG).i("reconnect: pump re-advertised at $resolved")
             connect(resolved)
@@ -284,19 +284,39 @@ class PumpBleManager(context: Context) {
         return false
     }
 
-    /** Scan briefly for an advertising pump candidate; returns its current address, or null. */
-    suspend fun findPumpAddress(timeoutMs: Long = 8_000): String? {
+    /**
+     * Scan briefly for an advertising pump candidate; returns its current address, or null. With
+     * [preferName], only a candidate advertising that name is taken (the remembered pump, not another one).
+     */
+    suspend fun findPumpAddress(timeoutMs: Long = 8_000, preferName: String? = null): String? {
+        fun pick() = _devices.value.values.firstOrNull {
+            it.isPumpCandidate && (preferName.isNullOrBlank() || it.name == preferName)
+        }?.address
         startScan()
         try {
             val deadline = System.currentTimeMillis() + timeoutMs
             while (System.currentTimeMillis() < deadline) {
-                _devices.value.values.firstOrNull { it.isPumpCandidate }?.let { return it.address }
+                pick()?.let { return it }
                 kotlinx.coroutines.delay(200)
             }
-            return _devices.value.values.firstOrNull { it.isPumpCandidate }?.address
+            return pick()
         } finally {
             stopScan()
         }
+    }
+
+    /**
+     * Wait until the connected link's GATT services are discovered (discovery runs just after CONNECTED).
+     * Arming reads characteristics by UUID, so it needs this; true when discovered within [timeoutMs].
+     */
+    suspend fun awaitDiscovered(timeoutMs: Long = 5_000): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (_status.value.state != LinkState.CONNECTED) return false
+            if (_gatt.value.isNotEmpty()) return true
+            kotlinx.coroutines.delay(50)
+        }
+        return _gatt.value.isNotEmpty()
     }
 
     private suspend fun awaitConnected(timeoutMs: Long): Boolean {
@@ -378,13 +398,28 @@ class PumpBleManager(context: Context) {
         )
     }
 
-    suspend fun requestMtu(mtu: Int = 247): Result<Int> = runCatching {
-        val c = connection ?: error("not connected")
-        val granted = c.requestMtu(mtu).await()
-        _status.update { it.copy(mtu = granted) }
-        Timber.tag(TAG).i("MTU requested=$mtu granted=$granted")
-        granted
-    }.onFailure { Timber.tag(TAG).e(it, "mtu: failed: ${describe(it)}") }
+    /**
+     * Requests [mtu] on the current link. If the request fails but an earlier request already negotiated
+     * exactly [mtu] on this link, that value is returned instead: on Android 11 and older a repeat MTU request
+     * reaches the pump, which rejects it (GATT status 4), although the link is still at [mtu]
+     * ([MtuPolicy.afterFailedRequest]). `status.mtu` is reset on every new connection, so it always belongs
+     * to the current link.
+     */
+    suspend fun requestMtu(mtu: Int = 247): Result<Int> {
+        val c = connection ?: return Result.failure<Int>(IllegalStateException("not connected"))
+            .also { Timber.tag(TAG).e("mtu: failed: not connected") }
+        val alreadyNegotiated = _status.value.mtu
+        return runCatching {
+            val granted = c.requestMtu(mtu).await()
+            _status.update { it.copy(mtu = granted) }
+            Timber.tag(TAG).i("MTU requested=$mtu granted=$granted")
+            granted
+        }.recoverCatching { e ->
+            val kept = MtuPolicy.afterFailedRequest(mtu, alreadyNegotiated) ?: throw e
+            Timber.tag(TAG).w("MTU repeat request rejected (${describe(e)}); link already at $kept, keeping it")
+            kept
+        }.onFailure { Timber.tag(TAG).e(it, "mtu: failed: ${describe(it)}") }
+    }
 
     // ---- Read / write / notify ----------------------------------------------------------------
 

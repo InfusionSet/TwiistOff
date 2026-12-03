@@ -24,70 +24,103 @@ payload shape are known but the command has not yet been accepted on the bench. 
 
 | Opcode | Name | State | Notes |
 |--------|------|-------|-------|
-| 0x0400 | `clearPumpAlert` | ✅ Verified | clears alerts, not alarms |
-| 0x0402 | `clearPumpNotice` | ✅ Verified | therapy number + bit mask |
-| 0x0700 | `silenceAlarms` | 🧪 Identified | payload = **therapy number only** (no other field, so no duration). Sent empty on the bench → `0x1403`; not yet sent with the number, so its effect is ⛔ TBD |
-| 0x0D00 | `alarmReset` | ✅ Verified | therapy number only; accepted only while status byte 90 = 1; **reboots the pump** (§6.2). TwiistOff: `POST /pump/alarm-reset`, gated on byte 90 |
-| 0x0E00–0x0E02 | acknowledge pump / CGM / loop notification audio | unsupported | `0x0E00` → `0x13FB` on the bench |
+| 0x0400 | `clearPumpAlert` | ✅ Verified | therapy number + `u16` alert bit mask; clears alerts, not alarms. TwiistOff: **Clear** on an alert banner, Pump tools, `POST /pump/clear-alert?mask=` |
+| 0x0402 | `clearPumpNotice` | ✅ Verified | therapy number + `u16` notice bit mask. TwiistOff: **Clear** on a notice banner, Pump tools, `POST /pump/clear-notice?mask=` |
+| 0x0700 | `silenceAlarms` | 🧪 Identified | payload = **therapy number only** (no other field, so no duration); an empty payload is refused `0x1403`. TwiistOff sends it with the therapy number (**Silence the alarm** in the alarm wizard, Pump tools, `POST /pump/silence`), but it has not yet been sent on the bench, so its effect is ⛔ TBD; read it from status byte 91 (alarm audio bit `0x04`) |
+| 0x0D00 | `alarmReset` | ✅ Verified | therapy number only; accepted only while status byte 90 = 1; **restarts the pump** ([Setup and recovery §6.2](setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion)). TwiistOff: the alarm wizard, Pump tools, `POST /pump/alarm-reset`, gated on byte 90 |
+| 0x0E00–0x0E02 | acknowledge pump / CGM / loop notification audio | unsupported | the pump refuses them as invalid commands (`0x0E00` → `0x13FB` on the bench). TwiistOff **never sends them**: its command paths refuse these opcodes before sealing a frame. Silence an alarm with `0x0700`; clear alerts and notices with `0x0400` / `0x0402` |
 
 ### Settings
 
 Settings values follow the therapy number; layouts and units confirmed on the bench 2026-12-02 unless
-marked.
+marked. The full configure write list (order, value lengths, what the verify record carries) is in
+[Setup and recovery §6.0](setup-and-recovery.md#60-configure-the-20-settings-writes).
 
 | Opcode | Name | Notes |
 |--------|------|-------|
-| 0x8000 | `setPumpIdleAlertDuration` | verified; `u16 LE minutes` (app offers e.g. 15/30/60; default off, 30). The pump raised `pumpIdle` 15:00 after delivery stopped with 15 min set |
-| 0x8002 | `adjustStartingCassetteVolume` | `u16` UE2; used when the volume is edited on a same-cassette battery change |
-| 0x8003 | `setStartingCassetteVolume` | verified; 300 U = `0x7530` |
-| 0x8004 | `setLowInsulinAlert` | verified; `u16 LE` units × 100, **0 = off** |
-| 0x8005 / 0x8006 | `setMaxBasalRate` / `setMaxBolus` | identified, not yet sent |
-| 0x8007 | `setWalkawayTimeout` | verified; `u8 minutes`, 0 = off |
-| 0x8008 | `setOneButtonBolus` | verified; `u8` 0/1 (default off) |
-| 0x8009 | `setClosedLoop` | verified |
-| 0x800A | `setDeliveryLimits` | verified |
+| 0x8000 | `setPumpIdleAlertDuration` | verified; `u16 LE minutes` (15, 30 and 60 accepted; no known "off" value). The pump raised `pumpIdle` 15:00 after delivery stopped with 15 min set |
+| 0x8002 | `adjustStartingCassetteVolume` | `u16 LE` 0.01 U (0.01–300.00 U): corrects the starting volume of the attached cassette, e.g. after a same-cassette battery change when the reservoir shown is wrong. TwiistOff: **Correct volume** (Pump Menu, battery-change wizard), `POST /pump/cassette-volume` |
+| 0x8003 | `setStartingCassetteVolume` | verified; 300 U = `0x7530`; the pump shows 10 U less than declared |
+| 0x8004 | `setLowInsulinAlert` | verified; `u16 LE` units × 100, **0 = off**, up to **100.00 U** (101 U and above refused `0x13EE`). `verifyTherapySettings` does not compare it (nor the walk-away timeout); TwiistOff keeps its record equal to the pump anyway |
+| 0x8005 / 0x8006 | `setMaxBasalRate` / `setMaxBolus` | identified, not yet sent (TwiistOff writes both limits with `0x800A`) |
+| 0x8007 | `setWalkawayTimeout` | verified; `u8 minutes`, 0 = off (5, 10 and 15 accepted). An on-pump alert: when the phone has been out of contact this long the pump raises alert bit 4 `noRemoteInterface` (409-0004) and keeps delivering; clear it with `clearPumpAlert` 0x0400 mask `0x0010` |
+| 0x8008 | `setOneButtonBolus` | verified; `u8` 0/1 |
+| 0x8009 | `setClosedLoop` | verified; `u8` 0/1. With the loop on, the pump doses by itself (below) |
+| 0x800A | `setDeliveryLimits` | verified; `u16` max basal (0.01 U/h), `u16` max bolus (0.01 U) |
 | 0x800B | `setTime` | verified; Therapy value = `u32 LE` pump UTC seconds (2008 epoch) + `i16 LE` timezone offset minutes, so the frame payload is 8 bytes with the therapy prefix |
-| 0x800C | `setInsulinModel` | verified; `u8`: **1 = rapid-acting adult curve, 0 = child curve** (the app has only these two presets) |
-| 0x800D | `setGlucoseTargetPattern` | verified (two 48-value blocks, mg/dL × 100) |
-| 0x800F | `verifyTherapySettings` | Simple; 42-byte record; verified |
-| 0x8010 | `setPumpQuietMode` | identified |
-| 0x8011–0x8014 | CGM alert / display settings | feed the verification-record tail |
-| 0x8016 | `setPumpAudioSettings` | verified; `u8 quietMode, u8 level` (level 1/2/3 = low/medium/high; app default medium). The pump log echoes it as records `0x00E9` + `0x00E4` |
-| 0x8017 | `setCassetteChangeReminder` | `u8 enabled, u8 hours` (hours 48–72; app default off, 72 h). A pump notice, not a forced change |
-| 0x8019 | `setBasalPattern` | verified (U/h × 100) |
-| 0x801B | `setInsulinSensitivityPattern` | verified (mg/dL per U × 100) |
-| 0x801D | `setCarbRatioPattern` | verified (g per U × **10**) |
-| 0x801F | `setCGMSleepSettings` | |
-| 0x8700 / 0x8701 | `loopSetConfig` / `loopGetConfig` | set verified; get identified |
+| 0x800C | `setInsulinModel` | verified; `u8`: **1 = rapid-acting adult curve, 0 = child curve** (the only two presets) |
+| 0x800D | `setGlucoseTargetPattern` | verified; 196 bytes: two blocks (low, then high) of 48 × mg/dL × 100, each followed by its CRC16 |
+| 0x800F | `verifyTherapySettings` | Simple; 42-byte record; answers `01` (match) or `00` (differ); verified |
+| 0x8010 | `setPumpQuietMode` | identified (TwiistOff sets quiet mode through `0x8016`) |
+| 0x8011–0x8014 | CGM signal-loss / low / high alerts, glucose display range | verified as part of a configure; feed the verification-record tail |
+| 0x8016 | `setPumpAudioSettings` | verified; `u8 quietMode, u8 level` (level 1/2/3 = low/medium/high). The pump log echoes it as records `0x00E9` + `0x00E4` |
+| 0x8017 | `setCassetteChangeReminder` | verified as part of a configure; `u8 enabled, u8 hours` (hours 48–72). A pump notice, not a forced change |
+| 0x8019 | `setBasalPattern` | verified; 48 × U/h × 100, then the max basal rate, then the CRC16 |
+| 0x801B | `setInsulinSensitivityPattern` | verified; 48 × mg/dL per U × 100, then the CRC16 |
+| 0x801D | `setCarbRatioPattern` | verified; 48 × g per U × **10**, then the CRC16, then the max basal rate |
+| 0x801F | `setCGMSleepSettings` | verified as part of a configure; 9 bytes: `u16` start minute, `u16` end minute, `u16` low, `u16` high (mg/dL × 100), `u8` on |
+| 0x8310 | `setCgmInfo` | verified as part of a configure; 52 bytes, all zero when no CGM is used |
+| 0x8700 / 0x8701 | `loopSetConfig` / `loopGetConfig` | set verified (10 bytes: safety limit, pre-meal low / high, workout low / high, mg/dL × 100); get identified (TwiistOff: **Read loop config from the pump**) |
 
 ### Delivery / cassette
 
 | Opcode | Name | State | Notes |
 |--------|------|-------|-------|
 | 0x8100 | `startBasal` | ✅ Verified | Therapy |
-| 0x8101 | `temporaryModifyBasal` | 🟡 Partial | percent temp basal; **verified live 2026-11-30**, range ⛔ TBD |
+| 0x8101 | `temporaryModifyBasal` | ✅ Verified | percent temp basal: **0–200 %** of the basal pattern accepted, 201 % and above refused `0x13EE`; 0 % is a zero temp basal ([Delivery](delivery.md)) |
 | 0x8102 | `temporaryOverrideBasal` | ✅ Verified | absolute U/h temp basal; **verified live 2026-11-30** (the driver primitive) |
 | 0x8103 | `stopBasal` | ✅ Verified | |
 | 0x8104 | `stopTempBasal` | ✅ Verified | **verified live 2026-11-30** |
 | 0x8200 | `stopNormalBolus` | ✅ Verified | |
 | 0x8201 | `stopExtendedBolus` | 🧪 Identified | extended-bolus *start* is ⛔ TBD |
-| 0x8202 | `stopCannulaFillBolus` | 🧪 Identified | stop path; identified 2026-11-30, not yet exercised |
+| 0x8202 | `stopCannulaFillBolus` | ✅ Verified | therapy number only → `0x8282`; stops a running cannula fill (log `0x0060` = delivered, requested, id); a no-op when nothing runs |
 | 0x820A | `startCannulaFill` | 🧪 Identified (not yet sent on the bench) | Therapy |
 | 0x8400 | `performSimpleCorrectionBolusCalculator` | ✅ Verified | delivery |
-| 0x8401–0x8403 | other calculator variants | ⛔ TBD | shapes known, behaviour unverified |
+| 0x8401 | `performSimpleMealCalculator` | ✅ Verified | therapy number + 23 B: BG mg/dL×100, carbs (whole g), recommended, normal (delivered), extended, extended minutes, active insulin, target low, target high, calc time u32, override u8 → `0x8481` consumed, next, bolus id, **meal id** (the event id of the `0x007E` meal record), `0000` |
+| 0x8402–0x8403 | closed-loop calculator variants | ⛔ TBD | shapes known, behaviour unverified |
 | 0x8803 | `deleteMeal` | 🧪 Identified | not yet sent |
-| 0x8804 | `cassetteChange` | ✅ Verified | therapy number only; sets cassette-change mode, clears prime-done / therapy-ready |
-| 0x8805 | `batteryChange` | 🟡 Partial | therapy number only; accepted once (reset the self-test). It is sent **before** a battery swap that keeps the cassette (§6.2); the full pump-side effect is ⛔ TBD |
-| 0x8900–0x8904 | prime start/stop/complete/reset/tubing | ✅ Verified | |
+| 0x8804 | `cassetteChange` | ✅ Verified | **therapy number only**; sets cassette-change mode (left only by a restart), clears prime-done / therapy-ready. TwiistOff refuses it while basal runs (stop basal first): **Change cassette…** on the cassette set-up page, Pump tools, `POST /pump/cassette-change` |
+| 0x8805 | `batteryChange` | 🟡 Partial | **therapy number only**; accepted once (reset the self-test). It is sent **before** a battery swap that keeps the cassette ([Setup and recovery §6.2](setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion)); the full pump-side effect is ⛔ TBD. Needs RIS messages 13.54 or later: on older firmware TwiistOff sends `0x8804` instead. Refused while basal runs. TwiistOff: the battery-change wizard, Pump tools, `POST /pump/battery-change` |
+| 0x8900–0x8904 | prime start/stop/complete/reset/tubing | ✅ Verified | `primeComplete 0x8902` is accepted only at priming state 3 (minimum volume met) |
+
+### Firmware gates
+
+Some commands need a minimum pump firmware. The pump announces its versions on `e5332001` as five
+`u16 LE` values: messages major, messages minor, events major, events minor, operating mode (0 =
+bootloader, 1 = full application); see [Status fields](status-fields.md#ris-version-block-e5332001).
+Versions compare as `major × 1000 + minor` (13.76 → 13076). TwiistOff reads the block right after
+every arm and on every `e5332001` indication (`pump/RisGate.kt`). A command below its minimum is not
+sent: `batteryChange` falls back to `cassetteChange`, and a settings write is skipped and reported.
+While the version is unknown nothing is gated.
+
+| Opcode | Command | Minimum RIS messages version |
+|--------|---------|------------------------------|
+| 0x8805 | `batteryChange` | 13.54 |
+| 0x8308 | `clearCgmNotice` | 13.56 |
+| 0x8000 | `setPumpIdleAlertDuration` | 13.56 |
+| 0x8015 | (setting) | 13.58 |
+| 0x8017 | `setCassetteChangeReminder` | 13.68 |
+| 0x8016 | `setPumpAudioSettings` | 13.69 |
+| 0x8018 | `playPumpAudioLevel` | 13.70 |
+| 0x8020 | `setCheckGlucoseReminder` | 13.70 |
+| 0x801F | `setCGMSleepSettings` | 13.71 |
+| 0x8904 | `primeTubingStart` | 13.72 |
+
+The bench unit reports 13.76, so nothing is gated on it.
 
 ### Pump-local features worth knowing
 
-- **One-button bolus** (Therapy Settings, off by default): the physical button can deliver a
-  bolus without the phone (1 U per press, capped at max bolus or 10 U). A third-party client
-  should leave it off or history-sync those boluses so they are not invisible.
-- **Closed loop / CGM on the pump:** readable and controllable. A client must check the
-  closed-loop flag before commanding; if a previous app left loop enabled, the pump can keep
-  making its own decisions. TwiistOff's Monitor page shows the loop state and the Adjust page has the
-  loop switch (`setClosedLoop 0x8009`); the status-side flag is not yet confirmed (§5).
+- **One-button bolus** (`0x8008`): the physical button can deliver a bolus without the phone (1 U
+  per press, capped at max bolus or 10 U). A third-party client should leave it off or history-sync
+  those boluses so they are not invisible. TwiistOff's bench default turns it on; the bench replay
+  preset turns it off.
+- **Closed loop on the pump:** with the loop on, the pump **doses by itself, even with no CGM
+  attached**, and can set a high basal rate from calculator BG and carbs alone. A client must check the
+  closed-loop flag before commanding; if a previous app left the loop enabled, the pump keeps making
+  its own decisions. TwiistOff keeps the loop setting **off** in its stored settings, writes it with
+  every configure, and blocks every delivery start while the status says the loop is on (the Monitor
+  page shows the loop state; the Adjust and Therapy settings pages switch it through the stored
+  setting, with a confirmation to turn it on). The status-side flag (byte 44) is described in
+  [Status fields](status-fields.md#pumpstatus-field-map-verified-offsets).
 - **Basal check from the button:** ~3-second hold → three ascending tones = delivering, single
   beep = not delivering. Do not confuse with the 5-second hold that opens pairing mode.

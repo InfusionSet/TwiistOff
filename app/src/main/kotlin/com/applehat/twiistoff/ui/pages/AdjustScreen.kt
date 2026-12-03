@@ -46,6 +46,8 @@ fun AdjustScreen(vm: MainViewModel) {
     val result by vm.pumpResult.collectAsState()
 
     var rate by remember { mutableStateOf("0.50") }
+    var percentMode by remember { mutableStateOf(false) }
+    var loopWarning by remember { mutableStateOf(false) }
     var minutes by remember { mutableStateOf("60") }
     var confirmTemp by remember { mutableStateOf(false) }
     var confirmResume by remember { mutableStateOf(false) }
@@ -54,15 +56,16 @@ fun AdjustScreen(vm: MainViewModel) {
     val mins = minutes.toIntOrNull()
     val tempProblem = when {
         rateUph == null -> "Enter a rate"
-        rateUph != 0.0 && (rateUph < 0.10 || rateUph > 22.0) -> "Rate must be 0 or 0.10–22.00 U/h"
+        percentMode && (rateUph != Math.floor(rateUph) || rateUph < 0 || rateUph > 200) -> "Percent must be a whole number 0-200 %"
+        !percentMode && rateUph != 0.0 && (rateUph < 0.10 || rateUph > 22.0) -> "Rate must be 0 or 0.10–22.00 U/h"
         mins == null || mins < 30 || mins > 1440 -> "Duration must be 30–1440 minutes"
         else -> null
     }
     // Periodic tick so the stale-status gate re-evaluates even if the pump stops pushing status.
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(2000); tick++ } }
-    val gate = remember(status, s, tempProblem, tick) { SafetyGate.evaluate(status, s, tempProblem) }
-    val resumeGate = remember(status, s, tick) { SafetyGate.evaluate(status, s) }
+    val gate = remember(status, s, tempProblem, tick) { SafetyGate.evaluate(status, s, tempProblem, com.applehat.twiistoff.pump.PumpConditions.CommandClass.TEMP_BASAL) }
+    val resumeGate = remember(status, s, tick) { SafetyGate.evaluate(status, s, null, com.applehat.twiistoff.pump.PumpConditions.CommandClass.START_BASAL) }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -76,8 +79,12 @@ fun AdjustScreen(vm: MainViewModel) {
                 MetricRow("Temp active", "%d min left".format(s.tempBasalDurationRemainingMin ?: 0))
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                androidx.compose.material3.FilterChip(selected = !percentMode, onClick = { percentMode = false; rate = "0.50" }, label = { Text("U/h (0x8102)") })
+                androidx.compose.material3.FilterChip(selected = percentMode, onClick = { percentMode = true; rate = "50" }, label = { Text("% of pattern (0x8101)") })
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = rate, onValueChange = { rate = it }, label = { Text("U/h") },
+                    value = rate, onValueChange = { rate = it }, label = { Text(if (percentMode) "% (0-200)" else "U/h") },
                     singleLine = true, modifier = Modifier.weight(1f),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 )
@@ -87,7 +94,7 @@ fun AdjustScreen(vm: MainViewModel) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 )
             }
-            GatedActionButton("Start Temporary Basal (0x8102)", gate) { confirmTemp = true }
+            GatedActionButton(if (percentMode) "Start Temporary Basal (0x8101)" else "Start Temporary Basal (0x8102)", gate) { confirmTemp = true }
             StopButton("Cancel Temporary Basal (0x8104)") { vm.cancelTempBasal() }
             tempResult?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
@@ -105,13 +112,13 @@ fun AdjustScreen(vm: MainViewModel) {
         SectionCard(title = "Closed loop") {
             MetricRow("Loop", s.closedLoopEnabled?.let { if (it) "ENABLED" else "off" })
             Text(
-                "With the loop ENABLED the pump can dose on its own, which blocks manual delivery. For bench " +
-                    "testing, turn it off.",
+                "With the loop ENABLED the pump doses on its own, even with no CGM attached, and every manual " +
+                    "delivery is blocked. Keep it off. The toggle writes the stored setting (0x8009).",
                 style = MaterialTheme.typography.bodySmall,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { vm.pumpCommand(0x8009, "00") }) { Text("Loop OFF") }
-                OutlinedButton(onClick = { vm.pumpCommand(0x8009, "01") }) { Text("Loop ON") }
+                OutlinedButton(onClick = { vm.applySettings(vm.pumpSettings.value.copy(closedLoop = false)) }) { Text("Loop OFF") }
+                OutlinedButton(onClick = { loopWarning = true }) { Text("Loop ON…") }
             }
         }
 
@@ -124,12 +131,25 @@ fun AdjustScreen(vm: MainViewModel) {
 
     if (confirmTemp && rateUph != null && mins != null && tempProblem == null) {
         BenchConfirmSheet(
-            action = "Temp basal %.2f U/h for %d min".format(rateUph, mins),
+            action = if (percentMode) "Temp basal %d %% for %d min".format(rateUph.roundToInt(), mins) else "Temp basal %.2f U/h for %d min".format(rateUph, mins),
             onConfirm = {
                 confirmTemp = false
-                vm.setTempBasal((rateUph * 100).roundToInt(), mins)
+                if (percentMode) vm.setTempBasalPercent(rateUph.roundToInt(), mins) else vm.setTempBasal((rateUph * 100).roundToInt(), mins)
             },
             onDismiss = { confirmTemp = false },
+        )
+    }
+
+    if (loopWarning) {
+        BenchConfirmSheet(
+            action = "Turn the pump's closed loop ON (setClosedLoop 0x8009 = 01)",
+            detail = "The pump will dose insulin by itself, even with NO CGM attached, and can set a high basal rate " +
+                "from calculator BG and carbs alone. Every other delivery control stays blocked while it is on.",
+            onConfirm = {
+                loopWarning = false
+                vm.applySettings(vm.pumpSettings.value.copy(closedLoop = true))
+            },
+            onDismiss = { loopWarning = false },
         )
     }
 

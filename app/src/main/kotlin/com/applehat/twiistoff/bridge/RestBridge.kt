@@ -10,6 +10,7 @@ import com.applehat.twiistoff.protocol.PumpMessages
 import com.applehat.twiistoff.protocol.RawWireBytes
 import com.applehat.twiistoff.protocol.SetTimePayload
 import com.applehat.twiistoff.protocol.TempBasalStatus
+import com.applehat.twiistoff.pump.AutoReconnect
 import com.applehat.twiistoff.pump.PairingFlow
 import com.applehat.twiistoff.pump.PumpReadiness
 import com.applehat.twiistoff.pump.ReplacementData
@@ -52,8 +53,18 @@ import java.net.URLDecoder
  *                                     out of order with a 409 "blocked at <STAGE>: reason"
  *   POST /setup/blob?blob=HEX[&confirm=true] | /setup/write-blob?confirm=true
  *   POST /setup/selfcheck | /setup/fill?units= | /setup/prime | /setup/stop-prime
- *   POST /setup/basal[?rate=] | /setup/cannula-fill?units= | /setup/stop-cannula-fill
+ *   POST /setup/basal[?rate=&setPattern=] | /setup/cannula-fill?units= | /setup/stop-cannula-fill
  *                                     post-pairing stages; identical semantics to the Setup UI
+ *   POST /setup/configure | /setup/verify | /setup/new-cassette   Configure pump (all 20 stored settings) / verify / new cassette
+ *   GET  /settings | /settings/export; POST /settings/import | /settings/preset | /settings/set | /settings/write
+ *                                     the app's stored therapy settings (the only copy), edits and writes
+ *   GET  /pump/conditions             active pump conditions and what each blocks (the Safety gate's table)
+ *   GET  /recovery[?kind=]; POST /recovery/begin?kind= | /recovery/choice   the recovery wizards' plans and choices
+ *   POST /pump/stop-basal | resume-basal | silence | battery-change | cassette-change | cassette-volume |
+ *        clear-alert | clear-notice | rearm      recovery commands (same SetupRunner calls as the app)
+ *   POST /setup/reconnect[?wait=true|cancel=true]   reconnect + re-arm the remembered pump (the start-up
+ *                                     path, on demand); link set-up only, nothing therapeutic
+ *   POST /setup/auto-reconnect?enabled=   start-up reconnect on/off; POST /setup/forget-pump
  *   POST /scan/start | /scan/stop
  *   POST /connect?address=X           connect (bond/pairing runs through BondManager)
  *   POST /connect-pump                scan, pick the first pump candidate and connect
@@ -98,6 +109,8 @@ class RestBridge(
     private val link: com.applehat.twiistoff.pump.PumpLink,
     private val history: com.applehat.twiistoff.pump.PumpHistoryStore? = null,
     private val setup: SetupRunner,
+    /** The automatic reconnect (start-up, the Reconnect button and POST /setup/reconnect share it). */
+    private val auto: AutoReconnect? = null,
     private val port: Int = 8090,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -247,11 +260,53 @@ class RestBridge(
                         "GET /setup and the Setup tab; writing it to the pump still needs an armed " +
                         "session and POST /setup/write-blob?confirm=true.")
             }
-            method == "POST" && path == "/setup/scan" ->
+            method == "POST" && path == "/setup/reconnect" -> {
+                val a = auto ?: return@withContext respond(socket, 501, err("automatic reconnect not available"))
+                if (q["cancel"]?.toBooleanStrictOrNull() == true) {
+                    a.cancel("stopped over REST")
+                    return@withContext respond(socket, 200, ok().put("reconnect", reconnectJson()).put("snapshot", setupJson()))
+                }
+                val started = a.start("rest")
+                if (started.isSuccess && q["wait"]?.toBooleanStrictOrNull() == true) {
+                    // Wait for this attempt to end (ready, failed, or the first back-off wait); bounded.
+                    val deadline = System.currentTimeMillis() + RECONNECT_WAIT_MS
+                    while (System.currentTimeMillis() < deadline) {
+                        val st = a.state.value
+                        if (!st.running || st.phase == AutoReconnect.Phase.BACKING_OFF) break
+                        kotlinx.coroutines.delay(250)
+                    }
+                }
+                val body = JSONObject().put("ok", started.isSuccess).put("action", "reconnect")
+                started.fold({ body.put("result", it) }, { body.put("error", it.message ?: "refused") })
+                return@withContext respond(
+                    socket,
+                    if (started.isSuccess) 200 else 409,
+                    body.put("reconnect", reconnectJson()).put("snapshot", setupJson()),
+                )
+            }
+            method == "POST" && path == "/setup/auto-reconnect" -> {
+                val enabled = q["enabled"]?.toBooleanStrictOrNull()
+                    ?: return@withContext respond(socket, 400, err("enabled=true|false required"))
+                ble.prefs.autoReconnect = enabled // either way clears the "turned itself off" reason
+                if (!enabled) auto?.cancel("automatic reconnect turned off")
+                setup.progress.record("rest", "auto-reconnect", "automatic reconnect at start-up turned ${if (enabled) "on" else "off"}")
+                ok().put("enabled", enabled).put("reconnect", reconnectJson())
+            }
+            method == "POST" && path == "/setup/forget-pump" -> {
+                auto?.cancel("pump forgotten")
+                val r = setup.forgetPump("rest")
+                ok().put("result", r.getOrNull()).put("reconnect", reconnectJson())
+            }
+            method == "POST" && path == "/setup/scan" -> {
+                stopAutoForManual()
                 return@withContext runSetupAction(socket, "scan") { setup.scan("rest") }
-            method == "POST" && path == "/setup/connect" ->
+            }
+            method == "POST" && path == "/setup/connect" -> {
+                stopAutoForManual()
                 return@withContext runSetupAction(socket, "connect") { setup.connect(q["address"], "rest") }
+            }
             method == "POST" && path == "/setup/bond" -> {
+                stopAutoForManual()
                 val pin = q["pin"] ?: body.trim().takeIf { it.isNotBlank() }
                 return@withContext runSetupAction(socket, "bond") { setup.bond(pin, q["address"], "rest") }
             }
@@ -315,7 +370,8 @@ class RestBridge(
                         ?: return@withContext respond(socket, 400, err("rate must be decimal U/h (e.g. rate=2.0) or omit it"))
                     Math.round(units * 100).toInt()
                 }
-                return@withContext runSetupAction(socket, "basal") { setup.basal(rateUe2, "rest") }
+                val setPattern = q["setPattern"]?.toBooleanStrictOrNull() ?: false
+                return@withContext runSetupAction(socket, "basal") { setup.basal(rateUe2, "rest", setPattern) }
             }
             method == "POST" && path == "/setup/cannula-fill" -> {
                 val ue2 = parseUnits(q, PairingFlow.CANNULA_FILL_DEFAULT_UE2)
@@ -324,10 +380,112 @@ class RestBridge(
             }
             method == "POST" && path == "/setup/stop-cannula-fill" ->
                 return@withContext runSetupAction(socket, "stop-cannula-fill") { setup.stopCannulaFill("rest") }
-            method == "POST" && path == "/scan/start" -> { ble.startScan(); ok() }
+            // ---- Therapy settings (the app's stored record; the pump cannot read it back) ----------
+            method == "GET" && path == "/settings" -> settingsJson()
+            method == "GET" && path == "/settings/export" ->
+                return@withContext respondText(socket, 200, setup.settingsStore().exportJson())
+            method == "POST" && path == "/settings/import" -> {
+                // App-only: replaces the stored record; every setting is then "not written" until written.
+                val r = setup.settingsStore().importJson(body)
+                if (r.isFailure) return@withContext respond(socket, 400, err(r.exceptionOrNull()?.message ?: "import failed"))
+                settingsJson().put("ok", true).put("note", "imported into the app only; POST /settings/verify, or write with /settings/write?all=true or /settings/configure")
+            }
+            method == "POST" && path == "/settings/preset" -> {
+                val preset = when (q["name"]) {
+                    "defaults" -> com.applehat.twiistoff.pump.PumpSettings.DEFAULTS
+                    "bench-replay" -> com.applehat.twiistoff.pump.PumpSettings.BENCH_REPLAY
+                    else -> return@withContext respond(socket, 400, err("name must be defaults or bench-replay"))
+                }
+                val changed = setup.settingsStore().replace(preset)
+                settingsJson().put("ok", true).put("changed", JSONArray(changed.map { it.name }))
+                    .put("note", "loaded in the app only; nothing was written to the pump")
+            }
+            method == "POST" && path == "/settings/set" -> {
+                // Body: a JSON object with any export fields to change (e.g. {"maxBolusUe2": 400}).
+                // Stores them and writes the setting(s) that changed, then re-verifies.
+                val next = com.applehat.twiistoff.pump.PumpSettings.fromJson(body.ifBlank { "{}" }, setup.settingsStore().current(), requireHeader = false)
+                    .getOrElse { return@withContext respond(socket, 400, err(it.message ?: "invalid settings")) }
+                return@withContext runBatch(socket, "settings-set") { setup.applySettings(next, "rest") }
+            }
+            method == "POST" && path == "/settings/write" -> {
+                // Write stored values: ?setting=NAME (or opcode hex), or ?all=true for every unwritten one.
+                val store = setup.settingsStore()
+                val which = when {
+                    q["all"]?.toBooleanStrictOrNull() == true -> store.unwritten.value
+                    q["setting"] != null -> setOf(
+                        com.applehat.twiistoff.pump.PumpSettings.Setting.byName(q["setting"]!!)
+                            ?: return@withContext respond(socket, 400, err("unknown setting ${q["setting"]}")),
+                    )
+                    else -> return@withContext respond(socket, 400, err("use ?setting=<name|opcode> or ?all=true"))
+                }
+                if (which.isEmpty()) return@withContext respond(socket, 200, settingsJson().put("ok", true).put("note", "nothing to write"))
+                return@withContext runBatch(socket, "settings-write") { setup.writeStored(which, "rest") }
+            }
+            method == "POST" && (path == "/settings/configure" || path == "/setup/configure") ->
+                return@withContext runBatch(socket, "configure") { setup.configure("rest") }
+            method == "POST" && (path == "/settings/verify" || path == "/setup/verify") ->
+                return@withContext runSetupAction(socket, "verify") {
+                    setup.verify("rest").map { if (it) "verify=01: the pump holds this app's settings" else "verify=00: the pump's settings differ from this app's" }
+                }
+
+            // ---- Conditions and recovery wizards (same plan as the app's Recovery pages) -----------
+            method == "GET" && path == "/pump/conditions" -> conditionsJson()
+            method == "GET" && path == "/recovery" -> {
+                val kind = q["kind"]?.let { k -> com.applehat.twiistoff.pump.RecoveryWizards.Kind.entries.firstOrNull { it.name.equals(k, true) } }
+                    ?: com.applehat.twiistoff.pump.RecoveryWizards.suggest(setup.conditions())
+                recoveryJson(kind)
+            }
+            method == "POST" && path == "/recovery/begin" -> {
+                val kind = q["kind"]?.let { k -> com.applehat.twiistoff.pump.RecoveryWizards.Kind.entries.firstOrNull { it.name.equals(k, true) } }
+                    ?: return@withContext respond(socket, 400, err("kind required: " + com.applehat.twiistoff.pump.RecoveryWizards.Kind.entries.joinToString { it.name }))
+                setup.beginRecovery(kind.name, "rest")
+                recoveryJson(kind).put("ok", true)
+            }
+            method == "POST" && path == "/recovery/choice" -> {
+                val same = q["sameCassette"]?.toBooleanStrictOrNull()
+                val line = q["lineFixed"]?.toBooleanStrictOrNull()
+                if (same == null && line == null) return@withContext respond(socket, 400, err("use sameCassette=true|false and/or lineFixed=true|false"))
+                return@withContext runSetupAction(socket, "recovery-choice") { setup.recoveryChoice(same, line, "rest") }
+            }
+            method == "POST" && path == "/setup/new-cassette" ->
+                return@withContext runSetupAction(socket, "new-cassette") { setup.beginNewCassette("rest") }
+            method == "POST" && path == "/pump/stop-basal" ->
+                return@withContext runSetupAction(socket, "stop-basal") { setup.stopBasal("rest") }
+            method == "POST" && path == "/pump/resume-basal" ->
+                return@withContext runSetupAction(socket, "resume-basal") { setup.resumeBasal("rest") }
+            method == "POST" && path == "/pump/silence" ->
+                return@withContext runSetupAction(socket, "silence") { setup.silenceAlarms("rest") }
+            method == "POST" && path == "/pump/battery-change" ->
+                return@withContext runSetupAction(socket, "battery-change") { setup.batteryChange("rest") }
+            method == "POST" && path == "/pump/cassette-change" ->
+                return@withContext runSetupAction(socket, "cassette-change") { setup.cassetteChange("rest") }
+            method == "POST" && path == "/pump/cassette-volume" -> {
+                val ue2 = parseUnits(q, -1)?.takeIf { it > 0 }
+                    ?: return@withContext respond(socket, 400, err("units=<U> or volumeUe2=<hundredths> required"))
+                return@withContext runSetupAction(socket, "cassette-volume") { setup.adjustCassetteVolume(ue2, "rest") }
+            }
+            method == "POST" && (path == "/pump/clear-alert" || path == "/pump/clear-notice") -> {
+                val mask = q["mask"]?.removePrefix("0x")?.toIntOrNull(16)
+                    ?: return@withContext respond(socket, 400, err("mask=<hex u16> required"))
+                return@withContext runSetupAction(socket, path.substringAfterLast('/')) {
+                    if (path.endsWith("alert")) setup.clearAlert(mask, "rest") else setup.clearNotice(mask, "rest")
+                }
+            }
+            method == "POST" && path == "/pump/rearm" ->
+                return@withContext runSetupAction(socket, "rearm") { setup.rearm("rest") }
+            method == "POST" && path == "/pump/calculator-bolus" -> {
+                // Bench: 0x8400 with an optional BG, or 0x8401 when carbs are given. Sent once.
+                val ue2 = parseUnits(q, -1)?.takeIf { it > 0 }
+                    ?: return@withContext respond(socket, 400, err("units=<U> required"))
+                val bgE2 = q["bg"]?.toDoubleOrNull()?.let { Math.round(it * 100).toInt() } ?: 0
+                val carbs = q["carbs"]?.toIntOrNull() ?: 0
+                return@withContext runSetupAction(socket, "calculator-bolus") { setup.calculatorBolus(ue2, bgE2, carbs, "rest") }
+            }
+            method == "POST" && path == "/scan/start" -> { stopAutoForManual(); ble.startScan(); ok() }
             method == "POST" && path == "/scan/stop" -> { ble.stopScan(); ok() }
             method == "POST" && path == "/connect" -> {
                 val address = q["address"] ?: return@withContext respond(socket, 400, err("address required"))
+                stopAutoForManual()
                 // A new connection is a new protocol session: drop every piece of cached session
                 // material BEFORE the link is (re)established. arming later starts from nothing.
                 link.reset("connect")
@@ -344,6 +502,7 @@ class RestBridge(
                 )
             }
             method == "POST" && path == "/disconnect" -> {
+                auto?.cancel("disconnected")
                 setup.resetStages("disconnect")
                 link.reset("disconnect")
                 ble.disconnect()
@@ -393,6 +552,7 @@ class RestBridge(
                 ok().put("pending", pending)
             }
             method == "POST" && path == "/bond/start" -> {
+                stopAutoForManual()
                 val address = q["address"] ?: ble.status.value.address
                     ?: return@withContext respond(socket, 400, err("address required"))
                 JSONObject().put("ok", ble.bond.startBond(address))
@@ -526,6 +686,11 @@ class RestBridge(
                     .put("lastReboot", s.lastReboot ?: JSONObject.NULL)
                     .put("lastTherapyOutcome", s.lastTherapyOutcome ?: JSONObject.NULL)
                     .put("autoRearmOnReboot", link.autoRearmOnReboot)
+                    .put("risMessagesVersion", s.risMessagesVersion?.let { com.applehat.twiistoff.pump.RisGate.format(it) } ?: JSONObject.NULL)
+                    .put("risOperatingMode", s.risOperatingMode ?: JSONObject.NULL)
+                    .put("lastRekeyAtMs", s.lastRekeyAtMs ?: JSONObject.NULL)
+                    .put("notificationAudio", com.applehat.twiistoff.pump.PumpConditions.audioText(s.notificationAudioBitField))
+                    .put("configurationState", s.configurationState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
                     .put("mtu", ble.status.value.mtu ?: JSONObject.NULL)
                     .put("error", s.error ?: JSONObject.NULL)
             }
@@ -586,6 +751,24 @@ class RestBridge(
                 // tempBasalModifier_percent = 0. Pump limits measured: rate 0.10-22.00 U/h (or exactly
                 // 0), duration 30-1440 minutes. A second command while one runs is refused (0x13ED):
                 // call /pump/temp-basal/stop first.
+                // Percent form (0x8101): ?percent=0..200 of the programmed pattern.
+                q["percent"]?.let { pctText ->
+                    val pct = pctText.toIntOrNull() ?: return@withContext respond(socket, 400, err("percent must be a whole number 0-200"))
+                    val dur = q["duration"]?.toIntOrNull() ?: q["minutes"]?.toIntOrNull()
+                        ?: return@withContext respond(socket, 400, err("duration required (minutes, 30-1440)"))
+                    val pr = link.setTempBasalPercent(pct, dur)
+                    val pf = pr.exceptionOrNull()
+                    if (pf != null) return@withContext respond(socket, if (pf is IllegalArgumentException) 400 else 409, err(pf.message ?: "temp basal failed"))
+                    val pc = pr.getOrThrow()
+                    return@withContext respond(
+                        socket, 200,
+                        JSONObject().put("ok", true).put("opcode", "0x%04x".format(pc.sentOpcode))
+                            .put("responseOpcode", "0x%04x".format(pc.responseOpcode))
+                            .put("payloadSent", pc.payloadSentHex ?: JSONObject.NULL)
+                            .put("percent", pct).put("durationMinutes", dur)
+                            .put("observed", tempBasalStatusJson(pc.observed)),
+                    )
+                }
                 val rateUe2 = q["rateUe2"]?.toIntOrNull()
                     ?: q["rate"]?.toDoubleOrNull()?.let { Math.round(it * 100).toInt() }
                     ?: return@withContext respond(
@@ -829,6 +1012,7 @@ class RestBridge(
                 )
             }
             method == "POST" && path == "/connect-pump" -> {
+                stopAutoForManual()
                 ble.startScan()
                 var pump: com.applehat.twiistoff.ble.ScannedDevice? = null
                 val deadline = System.currentTimeMillis() + 12_000
@@ -903,7 +1087,7 @@ class RestBridge(
             }
             method == "POST" && path == "/pump/stop-cannula-fill" -> {
                 // stopCannulaFillBolus (0x8202), a Therapy command: payload is the therapy number only.
-                // 0x8201 is stopExtendedBolus, 0x8202 stopCannulaFillBolus. NOT yet exercised on the bench.
+                // 0x8201 is stopExtendedBolus, 0x8202 stopCannulaFillBolus. Verified on the bench: answers 0x8282 and stops the fill (pump log 0x0060 = delivered, requested, id).
                 link.commandWithToken(0x8202, ByteArray(0)).fold(
                     onSuccess = { f ->
                         JSONObject()
@@ -918,10 +1102,10 @@ class RestBridge(
                             .put("authOk", f.authOk)
                             .put("crcOk", f.crcOk)
                             .put("payload", f.payload.toHex())
-                            .put("verifiedLive", false)
+                            .put("verifiedLive", true)
                             .put(
                                 "note",
-                                "not yet exercised on the bench. " +
+                                "the pump log record 0x0060 carries the delivered and requested volume. " +
                                     "If the fill continues, remove the pump battery - that always stops delivery.",
                             )
                     },
@@ -1016,12 +1200,15 @@ class RestBridge(
                 // link / scan / bond / setup
                 "GET /", "GET /status", "GET /devices", "GET /setup[?blob=]",
                 "POST /setup/scan", "POST /setup/connect?address=", "POST /setup/bond?pin=",
+                "POST /setup/reconnect[?wait=true|cancel=true]", "POST /setup/auto-reconnect?enabled=",
+                "POST /setup/forget-pump",
                 "POST /setup/registration?detect=true", "POST /setup/registration?ack=true&registered=",
                 "POST /setup/arm[?ltss=]", "POST /setup/blob?blob=&confirm=", "POST /setup/blob?clear=true",
                 "POST /setup/write-blob?confirm=true", "POST /setup/selfcheck",
                 "POST /setup/fill?units=", "POST /setup/prime", "POST /setup/stop-prime",
                 "POST /setup/prime-complete",
-                "POST /setup/basal[?rate=]", "POST /setup/cannula-fill?units=",
+                "POST /setup/configure", "POST /setup/verify", "POST /setup/new-cassette",
+                "POST /setup/basal[?rate=&setPattern=]", "POST /setup/cannula-fill?units=",
                 "POST /setup/stop-cannula-fill",
                 "POST /scan/start", "POST /scan/stop",
                 "POST /connect?address=", "POST /connect-pump", "POST /disconnect", "POST /reconnect",
@@ -1030,6 +1217,16 @@ class RestBridge(
                 "POST /subscribe?key=", "POST /unsubscribe?key=", "POST /subscribe-all",
                 "GET /notifications?limit=", "GET /pump/observed?limit=&pushes=", "POST /pump/observed/clear",
                 "GET /bond", "POST /pin?value=", "POST /bond/start?address=", "POST /bond/forget?address=",
+                // therapy settings, conditions, recovery
+                "GET /settings", "GET /settings/export", "POST /settings/import  (body = export JSON)",
+                "POST /settings/preset?name=defaults|bench-replay", "POST /settings/set  (body = JSON fields)",
+                "POST /settings/write?setting=|all=true", "POST /settings/configure", "POST /settings/verify",
+                "GET /pump/conditions", "GET /recovery[?kind=]", "POST /recovery/begin?kind=",
+                "POST /recovery/choice?sameCassette=&lineFixed=",
+                "POST /pump/stop-basal", "POST /pump/resume-basal", "POST /pump/silence",
+                "POST /pump/battery-change", "POST /pump/cassette-change", "POST /pump/cassette-volume?units=",
+                "POST /pump/clear-alert?mask=", "POST /pump/clear-notice?mask=", "POST /pump/rearm",
+                "POST /pump/calculator-bolus?units=&bg=&carbs=",
                 // pump protocol
                 "GET /pump/state", "GET /pump/ready", "POST /pump/arm[?respond=]  (empty body = stored LTSS)",
                 "POST /pump/command?opcode=&payload=",
@@ -1071,6 +1268,54 @@ class RestBridge(
             .put("mtu", st.mtu)
             .put("error", st.lastError)
             .put("subscribed", JSONArray(ble.subscribed.value.toList()))
+            .put("reconnect", reconnectJson())
+    }
+
+    /**
+     * The automatic reconnect: setting, remembered pump, and where the current or last run is. The
+     * remembered pump's key is never returned, only whether one is stored.
+     */
+    /**
+     * A manual scan / connect / bond takes over the link: stop a running automatic reconnect (or its
+     * pending retry) so the two do not fight over the pump. The setting itself is unchanged.
+     */
+    private fun stopAutoForManual() {
+        auto?.cancel("stopped: a manual scan, connect or bond took over")
+    }
+
+    private fun reconnectJson(): JSONObject {
+        val st = auto?.state?.value ?: AutoReconnect.State()
+        val remembered = setup.rememberedPump()
+        val stages = JSONArray()
+        AutoReconnect.Stage.entries.forEach { s ->
+            stages.put(
+                JSONObject().put("id", s.name).put("title", s.title).put(
+                    "state",
+                    when {
+                        s in st.stagesDone -> "DONE"
+                        s == st.stage -> "NOW"
+                        else -> "PENDING"
+                    },
+                ),
+            )
+        }
+        return JSONObject()
+            .put("enabled", ble.prefs.autoReconnect)
+            .put("offReason", ble.prefs.autoReconnectOffReason.takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            .put("rememberedPump", remembered?.let { JSONObject().put("address", it.first).put("name", it.second ?: JSONObject.NULL) } ?: JSONObject.NULL)
+            .put("phase", st.phase.name)
+            .put("phaseLabel", st.phase.label)
+            .put("running", st.running)
+            .put("trigger", st.trigger ?: JSONObject.NULL)
+            .put("attempt", st.attempt)
+            .put("maxAttempts", st.maxAttempts)
+            .put("stage", st.stage?.name ?: JSONObject.NULL)
+            .put("stages", stages)
+            .put("detail", st.detail)
+            .put("lastError", st.lastError ?: JSONObject.NULL)
+            .put("nextAttemptInMs", st.nextAttemptAtMs?.let { maxOf(0L, it - System.currentTimeMillis()) } ?: JSONObject.NULL)
+            .put("verdict", st.verdict ?: JSONObject.NULL)
+            .put("needsSetUp", st.needsSetUp)
     }
 
     /**
@@ -1202,6 +1447,8 @@ class RestBridge(
             .put("nextAction", plan.nextAction)
             .put("stages", stages)
             .put("actions", actions)
+            .put("autoReconnectEnabled", ble.prefs.autoReconnect)
+            .put("reconnect", reconnectJson())
             .put("pump", pump)
             .put(
                 "bond",
@@ -1239,6 +1486,114 @@ class RestBridge(
                     "this same snapshot after each step; ordering is enforced by the state machine " +
                     "(409 with a \"blocked at <STAGE>\" error).",
             )
+    }
+
+    /** The app's stored settings: each setting's value in words and on the wire, and which are unwritten. */
+    private fun settingsJson(): JSONObject {
+        val store = setup.settingsStore()
+        val s = store.current()
+        val unwritten = store.unwritten.value
+        val arr = JSONArray()
+        com.applehat.twiistoff.pump.PumpSettings.Setting.entries.forEach { st ->
+            arr.put(
+                JSONObject()
+                    .put("name", st.name)
+                    .put("opcode", "0x%04X".format(st.opcode))
+                    .put("title", st.title)
+                    .put("value", s.describe(st))
+                    .put("wire", s.encode(st).toHex())
+                    .put("length", st.valueLength)
+                    .put("inVerifyRecord", st.inVerifyRecord)
+                    .put("editable", st.editable)
+                    .put("unwritten", st in unwritten),
+            )
+        }
+        val p = setup.progress.state.value
+        return JSONObject()
+            .put("settings", arr)
+            .put("problems", JSONArray(s.problems()))
+            .put("verifyRecord", s.verifyRecord().toHex())
+            .put("lastVerifyMatch", p.lastVerifyMatch ?: JSONObject.NULL)
+            .put("configurationState", link.state.value.configurationState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
+            .put("lastWrites", JSONArray(p.configureReport.map { r ->
+                JSONObject().put("setting", r.setting.name).put("accepted", r.accepted).put("outcome", r.outcome).put("valueSent", r.valueHex)
+            }))
+            .put("export", JSONObject(s.toJson()))
+    }
+
+    /** Run a settings batch (configure / write / set) and answer with what landed. */
+    private suspend fun runBatch(socket: Socket, action: String, block: suspend () -> Result<SetupRunner.WriteBatch>) {
+        val r = runCatching { block() }.getOrElse { Result.failure(it) }
+        val body = JSONObject().put("action", action)
+        r.fold(
+            onSuccess = { b ->
+                body.put("ok", b.allAccepted && b.verifyMatch != false)
+                    .put("result", b.summary)
+                    .put("writes", JSONArray(b.results.map { w ->
+                        JSONObject().put("setting", w.setting.name).put("opcode", "0x%04X".format(w.setting.opcode))
+                            .put("accepted", w.accepted).put("outcome", w.outcome).put("valueSent", w.valueHex)
+                    }))
+                    .put("verifyMatch", b.verifyMatch ?: JSONObject.NULL)
+                    .put("configurationState", b.configurationState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
+            },
+            onFailure = { body.put("ok", false).put("error", it.message ?: "failed") },
+        )
+        respond(socket, if (r.isFailure) 409 else 200, body)
+    }
+
+    /** Active pump conditions and, per command kind, whether it is allowed and why not. */
+    private fun conditionsJson(): JSONObject {
+        val c = setup.conditions()
+        val allows = JSONObject()
+        com.applehat.twiistoff.pump.PumpConditions.CommandClass.entries.forEach { cmd ->
+            allows.put(cmd.name, c.refusal(cmd) ?: "allowed")
+        }
+        return JSONObject()
+            .put("conditions", JSONArray(c.active.map { a ->
+                JSONObject().put("condition", a.condition.name).put("severity", a.severity.name)
+                    .put("text", a.text).put("action", a.action).put("recovery", a.recovery?.name ?: JSONObject.NULL)
+            }))
+            .put("commands", allows)
+            .put("suggestedWizard", com.applehat.twiistoff.pump.RecoveryWizards.suggest(c)?.name ?: JSONObject.NULL)
+    }
+
+    /** One recovery wizard's plan (null kind = none suggested: list the wizards). */
+    private fun recoveryJson(kind: com.applehat.twiistoff.pump.RecoveryWizards.Kind?): JSONObject {
+        val out = JSONObject().put("wizards", JSONArray(com.applehat.twiistoff.pump.RecoveryWizards.Kind.entries.map { it.name }))
+        if (kind == null) return out.put("kind", JSONObject.NULL).put("note", "no wizard suggested by the current conditions; pass kind=")
+        val p = setup.progress.state.value
+        val steps = com.applehat.twiistoff.pump.RecoveryWizards.plan(
+            kind,
+            com.applehat.twiistoff.pump.RecoveryWizards.Input(
+                connected = ble.status.value.state == LinkState.CONNECTED,
+                bonded = ble.status.value.address?.let { ble.bond.bondStateOf(it) } == android.bluetooth.BluetoothDevice.BOND_BONDED,
+                ltssStored = PairingFlow.ltssHexValid(ble.prefs.ltss),
+                state = link.state.value,
+                choices = p.recovery,
+                verifyMatch = p.lastVerifyMatch,
+            ),
+        )
+        val current = com.applehat.twiistoff.pump.RecoveryWizards.current(steps)
+        return out.put("kind", kind.name).put("title", kind.title)
+            .put("current", current?.title ?: JSONObject.NULL)
+            .put("steps", JSONArray(steps.map { s ->
+                JSONObject().put("title", s.title).put("state", s.state.name).put("text", s.text)
+                    .put("actions", JSONArray(s.actions.map { it.name }))
+            }))
+            .put("choices", JSONObject()
+                .put("sameCassette", p.recovery.sameCassette ?: JSONObject.NULL)
+                .put("lineFixed", p.recovery.lineFixed ?: JSONObject.NULL)
+                .put("changeCommandSent", p.recovery.changeCommandSent)
+                .put("alarmResetSent", p.recovery.alarmResetSent))
+    }
+
+    private fun respondText(socket: Socket, code: Int, text: String) {
+        val payload = text.toByteArray(Charsets.UTF_8)
+        val head = "HTTP/1.1 $code ${if (code == 200) "OK" else "Error"}\r\n" +
+            "Content-Type: application/json\r\n" +
+            "Content-Length: ${payload.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        OutputStreamHelper(socket).use { it.write(head.toByteArray()); it.write(payload) }
     }
 
     /** Run one stage action, then answer with the new snapshot (scriptable chaining). */
@@ -1380,6 +1735,15 @@ class RestBridge(
                 .put("lastLoopCompletePumpSeconds", l.lastLoopCompletePumpSeconds ?: JSONObject.NULL)
                 .put("notificationAudioBits", l.notificationAudioBits ?: JSONObject.NULL)
                 .put("middleHex", l.middleHex ?: JSONObject.NULL)
+                .put("ringColorName", l.ringColorName ?: JSONObject.NULL)
+                .put("grayReasonName", l.grayReasonName ?: JSONObject.NULL)
+                .put("calculationStageName", l.calculationStageName ?: JSONObject.NULL)
+                .put("noticeBits", l.noticeBits ?: JSONObject.NULL)
+                .put("alertBits", l.alertBits ?: JSONObject.NULL)
+                .put("urgentAlertBits", l.urgentAlertBits ?: JSONObject.NULL)
+                .put("workoutPresetActive", l.workoutPresetActive ?: JSONObject.NULL)
+                .put("preMealActive", l.preMealActive ?: JSONObject.NULL)
+                .put("targetOverrideMinutes", l.targetOverrideMinutes ?: JSONObject.NULL)
                 .put("payloadHex", l.payloadHex)
                 .put("provisional", true)
         } ?: JSONObject.NULL
@@ -1534,6 +1898,9 @@ class RestBridge(
 
     companion object {
         private const val TAG = "RestBridge"
+
+        /** How long `POST /setup/reconnect?wait=true` waits for the attempt to end. */
+        private const val RECONNECT_WAIT_MS = 75_000L
     }
 }
 

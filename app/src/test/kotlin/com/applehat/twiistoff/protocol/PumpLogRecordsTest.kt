@@ -131,9 +131,36 @@ class PumpLogRecordsTest {
         assertEquals("Cassette filled with 300.00 U", summary(0x0075, "3075"))
         assertEquals("Prime stopped after 6.16 U", summary(0x003E, "6802"))
         assertEquals("Prime complete, 6.16 U primed", summary(0x003F, "6802"))
-        assertEquals("Alerts cleared: pumpIdle (hyp)", summary(0x0084, "4000"))
+        assertEquals("Alerts cleared: pumpIdle", summary(0x0084, "4000"))
         assertEquals("Time zone UTC-360 min", summary(0x00E5, "98FE"))
         assertEquals(EventTypes.Family.Settings, EventTypes.family(0x00E4))
         assertEquals(EventTypes.Family.Alarm, EventTypes.family(0x0003))
+    }
+
+    // ---- Calculator boluses, meals, loop and cannula records (bench 2026-12-03) ---------------------
+
+    @Test
+    fun `calculator bolus records show carbs and a u16 meal id, not a u32`() {
+        // Bolus 34: 0.10 U, carbs 10 g, meal id 0x2439 = 9273 (the 0x007E record's event id), category 2.
+        assertEquals("Bolus 34 started: 0.10 U, calculator, carbs only, carbs 10 g, meal id 9273", summary(0x0059, "0A0022000A003924000002"))
+        // Bolus 35 completed: category 4, 15 s, carbs 10 g, meal id 0x243E = 9278.
+        assertEquals(
+            "Bolus 35 completed: 0.10 U, calculator, BG correction + carbs, in 15 s, carbs 10 g, meal id 9278",
+            summary(0x005B, "0A000A00230004000F000A003E240000"),
+        )
+        assertEquals("Glucose 120 mg/dL entered", summary(0x0082, "E02E0F7A9723000000000000"))
+        assertEquals("Meal entered: 10.00 g carbs", summary(0x007E, "E803B4002E7A9723" + "00".repeat(16)))
+    }
+
+    @Test
+    fun `cannula fill stop, delivery state, alert clear and the pump loop decode`() {
+        assertEquals("Cannula fill 37 stopped: 0.11 of 0.70 U", summary(0x0060, "0B0046002500"))
+        assertEquals("Alerts cleared: noRemoteInterface", summary(0x0084, "1000"))
+        assertEquals("Temp basal completed after 60 min", summary(0x0058, "3C00"))
+        assertEquals("Pump closed loop ON", summary(0x00E1, "01010000"))
+        assertEquals("Pump closed loop off", summary(0x00E1, "00010000"))
+        assertEquals("Pump loop override 16.57 U/h for 30 min (programmed 2.00 U/h)", summary(0x00F2, "79061E00C8002300"))
+        assertTrue(summary(0x00E2, "0100")!!.startsWith("Basal delivery state: manual pattern"))
+        assertEquals(EventTypes.Family.Delivery, EventTypes.family(0x00F2))
     }
 }

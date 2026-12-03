@@ -68,14 +68,42 @@ fun PumpMenuScreen(vm: MainViewModel, onNavigate: (String) -> Unit) {
         }
 
         SectionCard(title = "Cassette Change / Battery Change") {
+            Text(
+                "Each opens a wizard that starts from the pump's state and walks the physical steps.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedButton(onClick = { onNavigate(Routes.SETUP) }, modifier = Modifier.fillMaxWidth()) { Text("Cassette Change (set-up wizard)") }
             OutlinedButton(
-                onClick = { confirm = "Start cassette change (0x8804)" to { vm.pumpCommand(0x8804, "66450FB6"); onNavigate(Routes.SETUP) } },
+                onClick = {
+                    vm.beginRecovery(com.applehat.twiistoff.pump.RecoveryWizards.Kind.BATTERY_CHANGE)
+                    onNavigate(Routes.recovery(com.applehat.twiistoff.pump.RecoveryWizards.Kind.BATTERY_CHANGE.name))
+                },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Cassette Change → Set Up") }
+            ) { Text("Battery Change (wizard)") }
+            OutlinedButton(onClick = { onNavigate(Routes.RECOVERY) }, modifier = Modifier.fillMaxWidth()) { Text("All set-up & recovery wizards") }
+        }
+
+        SectionCard(title = "Cassette volume") {
+            Text(
+                "The pump cannot measure the fill; it counts down from the declared volume. Correct it only when the " +
+                    "reservoir shown is wrong (adjustStartingCassetteVolume 0x8002, the cassette's starting volume).",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            var vol by remember { mutableStateOf("") }
+            androidx.compose.material3.OutlinedTextField(
+                value = vol,
+                onValueChange = { vol = it },
+                label = { Text("Starting volume") },
+                suffix = { Text("U") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            val ue2 = vol.toDoubleOrNull()?.let { Math.round(it * 100).toInt() }
             OutlinedButton(
-                onClick = { confirm = "Battery change (0x8805)" to { vm.pumpCommand(0x8805, "") } },
+                onClick = { if (ue2 != null) confirm = "Correct the cassette volume to %.2f U (0x8002)".format(ue2 / 100.0) to { vm.adjustCassetteVolume(ue2) } },
+                enabled = ue2 != null && ue2 in 1..30000,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Battery Change") }
+            ) { Text("Correct volume") }
         }
 
         SectionCard(title = "Forget pump", container = MaterialTheme.colorScheme.errorContainer) {

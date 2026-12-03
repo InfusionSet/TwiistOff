@@ -50,7 +50,7 @@ fun DeliverScreen(vm: MainViewModel) {
     // Max bolus is a THERAPY SETTING (delivery-limits 0x800A / setMaxBolus 0x8006), not a constant.
     // Source it from what this app last wrote; read live so changing the setting reflects here.
     val maxBolusConfigured = vm.settings.maxBolusConfigured()
-    val maxBolusUe2 = vm.settings.scalars().maxBolusUe2
+    val maxBolusUe2 = vm.settings.current().maxBolusUe2
     val maxBolusU = maxBolusUe2 / 100.0
 
     val amount = units.toDoubleOrNull()

@@ -44,6 +44,9 @@ class PairingFlowTest {
         therapyVerifyMismatch: Boolean = false,
         cannulaFillHandled: Boolean = false,
         blobAvailable: Boolean = false,
+        configurationState: Long? = null,
+        lastVerifyMatch: Boolean? = null,
+        newCassette: Boolean = false,
     ) = PairingFlow.plan(
         PairingFlow.Input(
             connected = connected,
@@ -70,6 +73,9 @@ class PairingFlowTest {
             therapyVerifyMismatch = therapyVerifyMismatch,
             cannulaFillHandled = cannulaFillHandled,
             blobAvailable = blobAvailable,
+            configurationState = configurationState,
+            lastVerifyMatch = lastVerifyMatch,
+            newCassette = newCassette,
         ),
     )
 
@@ -99,27 +105,28 @@ class PairingFlowTest {
         assertEquals(PairingFlow.STAGE_ORDER, p.steps.map { it.id })
         assertEquals(PairingFlow.StepId.PUMP_PAIRING_MODE, PairingFlow.STAGE_ORDER.first())
         assertEquals(PairingFlow.StepId.READY, PairingFlow.STAGE_ORDER.last())
-        assertEquals(12, PairingFlow.STAGE_ORDER.size)
+        assertEquals(13, PairingFlow.STAGE_ORDER.size)
     }
 
     @Test
     fun `wizard groups cover every stage exactly once, in order, and number n of N`() {
         assertEquals(PairingFlow.WIZARD_STEP_COUNT, PairingFlow.WIZARD_GROUPS.size)
-        assertEquals(10, PairingFlow.WIZARD_STEP_COUNT)
+        assertEquals(11, PairingFlow.WIZARD_STEP_COUNT)
         // Every stage appears exactly once, and group order follows STAGE_ORDER.
         val flat = PairingFlow.WIZARD_GROUPS.flatten()
         assertEquals(PairingFlow.STAGE_ORDER.size, flat.size)
         assertEquals(PairingFlow.STAGE_ORDER.toSet(), flat.toSet())
         val firstIndex = flat.map { PairingFlow.STAGE_ORDER.indexOf(it) }
         assertEquals(firstIndex, firstIndex.sorted())
-        // Numbering: reset+connect share screen 1, prime/stop-prime share screen 7, READY is 10.
+        // Numbering: reset+connect share screen 1, prime/stop-prime share screen 7, CONFIGURE is 8, READY is 11.
         assertEquals(1, PairingFlow.wizardStepNumber(PairingFlow.StepId.PUMP_PAIRING_MODE))
         assertEquals(1, PairingFlow.wizardStepNumber(PairingFlow.StepId.CONNECT))
         assertEquals(2, PairingFlow.wizardStepNumber(PairingFlow.StepId.BOND))
         assertEquals(3, PairingFlow.wizardStepNumber(PairingFlow.StepId.REGISTRATION))
         assertEquals(7, PairingFlow.wizardStepNumber(PairingFlow.StepId.PRIME))
         assertEquals(7, PairingFlow.wizardStepNumber(PairingFlow.StepId.STOP_PRIME))
-        assertEquals(10, PairingFlow.wizardStepNumber(PairingFlow.StepId.READY))
+        assertEquals(8, PairingFlow.wizardStepNumber(PairingFlow.StepId.CONFIGURE))
+        assertEquals(11, PairingFlow.wizardStepNumber(PairingFlow.StepId.READY))
     }
 
     @Test
@@ -237,8 +244,8 @@ class PairingFlowTest {
     fun `armed without status - waiting for the pump self-check status`() {
         val p = plan(connected = true, bonded = true, armed = true, registrationAcknowledged = true)
         assertEquals(PairingFlow.StepId.SELF_CHECK, p.next?.id)
-        assertTrue(p.steps.first { it.id == PairingFlow.StepId.SELF_CHECK }.detail.contains("byte 15"))
-        assertTrue(p.steps.first { it.id == PairingFlow.StepId.SELF_CHECK }.detail.contains("pumpState"))
+        assertTrue(p.steps.first { it.id == PairingFlow.StepId.SELF_CHECK }.detail.contains("Attach the cassette"))
+        assertTrue(p.steps.first { it.id == PairingFlow.StepId.SELF_CHECK }.detail.contains("self-test"))
     }
 
     @Test
@@ -285,7 +292,7 @@ class PairingFlowTest {
         assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.PRIME))
         assertEquals(PairingFlow.StepId.STOP_PRIME, p.next?.id)
         assertTrue(p.steps.first { it.id == PairingFlow.StepId.PRIME }.detail.contains("2.64 U"))
-        assertTrue(p.nextAction.contains("Stop Prime"))
+        assertTrue(p.nextAction.contains("DROPS - STOP"))
     }
 
     @Test
@@ -296,34 +303,126 @@ class PairingFlowTest {
             primingStatus = 3, primingStarted = true, primingStopped = true,
         )
         assertEquals(PairingFlow.StepState.NEXT, p.stateOf(PairingFlow.StepId.STOP_PRIME))
-        assertTrue(p.nextAction.contains("DID YOU SEE DROPS FORM"))
+        assertTrue(p.nextAction.contains("Did drops form"))
+        assertTrue(p.nextAction.contains("Prime more"))
         assertEquals(PairingFlow.StepId.STOP_PRIME, p.next?.id)
     }
 
     @Test
-    fun `prime completed - next step is verify and start basal`() {
+    fun `prime completed on an unconfigured pump - next step is configure`() {
         val p = plan(
             connected = true, bonded = true, armed = true, registrationAcknowledged = true,
             pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
             primingStatus = 0, primingStarted = true, primingStopped = true, primeCompleted = true,
+            configurationState = 0,
         )
         assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.STOP_PRIME))
+        assertEquals(PairingFlow.StepId.CONFIGURE, p.next?.id)
+        assertTrue(p.nextAction.contains("all 20"))
+        assertTrue(p.nextAction.contains("0x0000"))
+    }
+
+    @Test
+    fun `prime completed on a configured pump - next step is verify and start basal`() {
+        val p = plan(
+            connected = true, bonded = true, armed = true, registrationAcknowledged = true,
+            pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
+            primingStatus = 0, primingStarted = true, primingStopped = true, primeCompleted = true,
+            configurationState = 0x1FFF,
+        )
+        assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.CONFIGURE))
         assertEquals(PairingFlow.StepId.START_BASAL, p.next?.id)
         assertTrue(p.nextAction.contains("0x800F"))
         assertTrue(p.nextAction.contains("0x8100"))
     }
 
     @Test
-    fun `verify mismatch - basal step explains the Settings detour instead of dead-ending`() {
+    fun `verify mismatch on a configured pump - configure is next again, not a dead end`() {
         val p = plan(
             connected = true, bonded = true, armed = true, registrationAcknowledged = true,
             pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
             primingStatus = 0, primingStarted = true, primingStopped = true, primeCompleted = true,
-            therapyVerifyMismatch = true,
+            configurationState = 0x1FFF, lastVerifyMatch = false,
         )
-        assertEquals(PairingFlow.StepState.NEXT, p.stateOf(PairingFlow.StepId.START_BASAL))
-        assertTrue(p.nextAction.contains("Settings"))
-        assertTrue(p.nextAction.contains("00"))
+        assertEquals(PairingFlow.StepState.NEXT, p.stateOf(PairingFlow.StepId.CONFIGURE))
+        assertEquals(PairingFlow.StepState.TODO, p.stateOf(PairingFlow.StepId.START_BASAL))
+        assertTrue(p.nextAction.contains("verify answered 00"))
+        assertTrue(p.nextAction.contains("import"))
+    }
+
+    @Test
+    fun `configure is refused in cassette-change mode and allowed otherwise when armed`() {
+        val armedStatus = armedInput().copy(pumpStatusSeen = true, pumpStateRaw = 0x0029, configurationState = 0)
+        assertTrue(PairingFlow.gate(armedStatus, PairingFlow.Action.CONFIGURE).allowed)
+        assertFalse(PairingFlow.gate(armedStatus.copy(pumpStateRaw = 0x0433), PairingFlow.Action.CONFIGURE).allowed)
+        assertFalse(PairingFlow.gate(PairingFlow.Input(connected = true, bonded = true), PairingFlow.Action.CONFIGURE).allowed)
+        val done = armedStatus.copy(configurationState = 0x1FFF, lastVerifyMatch = true)
+        assertTrue(PairingFlow.gate(done, PairingFlow.Action.CONFIGURE).alreadyDone)
+    }
+
+    @Test
+    fun `prime complete is accepted only at priming state 3`() {
+        val stoppedEarly = readyForBasalInput().copy(primeCompleted = false, primingStatus = 1)
+        val g1 = PairingFlow.gate(stoppedEarly, PairingFlow.Action.PRIME_COMPLETE)
+        assertFalse(g1.allowed)
+        assertTrue(g1.reason.contains("priming state 3"))
+        assertTrue(PairingFlow.gate(stoppedEarly, PairingFlow.Action.PRIME).allowed) // prime more
+        val minMet = stoppedEarly.copy(primingStatus = 3)
+        assertTrue(PairingFlow.gate(minMet, PairingFlow.Action.PRIME_COMPLETE).allowed)
+        val stillPriming = stoppedEarly.copy(primingStopped = false, primingStatus = 2)
+        assertFalse(PairingFlow.gate(stillPriming, PairingFlow.Action.PRIME_COMPLETE).allowed)
+    }
+
+    @Test
+    fun `stop prime is allowed whenever the pump is priming, even if this app did not start it`() {
+        val running = armedInput().copy(pumpStatusSeen = true, primingStatus = 2)
+        val g = PairingFlow.gate(running, PairingFlow.Action.STOP_PRIME)
+        assertTrue(g.allowed)
+        assertFalse(g.alreadyDone)
+    }
+
+    @Test
+    fun `after an app restart on a running pump every set-up stage reads as done from the pump state`() {
+        val p = plan(
+            connected = true, bonded = true, armed = true,
+            pumpStatusSeen = true, pumpStateRaw = 0x007B, selfTestPercent = 0,
+            configurationState = 0x1FFF, basalRateUe2 = 200,
+        )
+        assertTrue(p.complete)
+        assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.REGISTRATION)) // armed
+        assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.SELF_CHECK)) // bit 0x0020
+        assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.DECLARE_FILL)) // bit 0x0010
+    }
+
+    @Test
+    fun `a new-cassette set-up ignores the old cassette's prime-done bit`() {
+        val p = plan(
+            connected = true, bonded = true, armed = true,
+            pumpStatusSeen = true, pumpStateRaw = 0x007B, selfTestPercent = 100,
+            configurationState = 0x1FFF, newCassette = true,
+        )
+        assertEquals(PairingFlow.StepId.DECLARE_FILL, p.next?.id)
+    }
+
+    @Test
+    fun `after pairing the pump has no settings and no prime - the wizard starts at fill and configure follows`() {
+        // Pairing mode clears the configuration and the prime: first status 0x0029, configurationState 0.
+        val p = plan(
+            connected = true, bonded = true, armed = true,
+            pumpStatusSeen = true, pumpStateRaw = 0x0029, selfTestPercent = 100, configurationState = 0,
+        )
+        assertEquals(PairingFlow.StepId.DECLARE_FILL, p.next?.id)
+        assertEquals(PairingFlow.StepState.TODO, p.stateOf(PairingFlow.StepId.START_BASAL))
+        assertEquals(PairingFlow.StepState.NEXT, p.stateOf(PairingFlow.StepId.CONFIGURE))
+    }
+
+    @Test
+    fun `the fill step says the pump shows 10 U less than declared`() {
+        val p = plan(
+            connected = true, bonded = true, armed = true, registrationAcknowledged = true,
+            pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
+        )
+        assertTrue(p.steps.first { it.id == PairingFlow.StepId.DECLARE_FILL }.detail.contains("290.00 U"))
     }
 
     @Test
@@ -332,13 +431,13 @@ class PairingFlowTest {
             connected = true, bonded = true, armed = true, registrationAcknowledged = true,
             pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
             primingStatus = 0, primingStarted = true, primingStopped = true, primeCompleted = true,
-            basalStartSent = true,
+            basalStartSent = true, configurationState = 0x1FFF,
         )
         assertTrue(p.complete)
         assertNull(p.next)
         assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.READY))
         assertEquals(PairingFlow.StepState.TODO, p.stateOf(PairingFlow.StepId.CANNULA_FILL))
-        assertEquals(11 to 11, p.progress()) // 12 stages - 1 optional = 11 required
+        assertEquals(12 to 12, p.progress()) // 13 stages - 1 optional = 12 required
         assertTrue(p.nextAction.startsWith("Ready"))
     }
 
@@ -348,7 +447,7 @@ class PairingFlowTest {
             connected = true, bonded = true, armed = true, registrationAcknowledged = true,
             pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
             primingStatus = 0, primingStarted = true, primingStopped = true, primeCompleted = true,
-            basalRateUe2 = 200,
+            basalRateUe2 = 200, configurationState = 0x1FFF,
         )
         assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.START_BASAL))
         assertTrue(p.complete)
@@ -361,7 +460,7 @@ class PairingFlowTest {
             connected = true, bonded = true, armed = true, registrationAcknowledged = true,
             pumpStatusSeen = true, selfTestPercent = 100, fillDeclaredUe2 = 30000,
             primingStatus = 0, primingStarted = true, primingStopped = true, primeCompleted = true,
-            basalStartSent = true, cannulaFillHandled = true,
+            basalStartSent = true, cannulaFillHandled = true, configurationState = 0x1FFF,
         )
         assertEquals(PairingFlow.StepState.DONE, p.stateOf(PairingFlow.StepId.CANNULA_FILL))
         assertTrue(p.complete)
@@ -417,10 +516,13 @@ class PairingFlowTest {
         assertFalse(PairingFlow.gate(stopped, PairingFlow.Action.BASAL).allowed)
 
         val primed = stopped.copy(primeCompleted = true, primingStatus = 0)
-        assertTrue(PairingFlow.gate(primed, PairingFlow.Action.BASAL).allowed)
-        assertFalse(PairingFlow.gate(primed, PairingFlow.Action.CANNULA_FILL).allowed)
+        assertFalse(PairingFlow.gate(primed, PairingFlow.Action.BASAL).allowed) // not configured yet
+        assertTrue(PairingFlow.gate(primed, PairingFlow.Action.CONFIGURE).allowed)
+        val configured = primed.copy(configurationState = 0x1FFF)
+        assertTrue(PairingFlow.gate(configured, PairingFlow.Action.BASAL).allowed)
+        assertFalse(PairingFlow.gate(configured, PairingFlow.Action.CANNULA_FILL).allowed)
 
-        val basal = primed.copy(basalStartSent = true)
+        val basal = configured.copy(basalStartSent = true)
         assertTrue(PairingFlow.gate(basal, PairingFlow.Action.CANNULA_FILL).allowed)
     }
 

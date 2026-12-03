@@ -4,7 +4,7 @@
 the protocol.** TwiistOff is a first proof-of-concept for local bench testing and protocol
 research. Multi-unit confirmation is what turns "works on one pump" into "works on the pump."
 
-Read the [safety disclaimer in the README](https://github.com/applehat/TwiistOff-public#readme) first.
+Read the [safety disclaimer in the README](https://github.com/applehat/TwiistOff#readme) first.
 Nothing below overrides it.
 
 ---
@@ -38,8 +38,8 @@ Nothing below overrides it.
 Build:
 
 ```bash
-git clone https://github.com/applehat/TwiistOff-public.git
-cd TwiistOff-public
+git clone https://github.com/applehat/TwiistOff.git
+cd TwiistOff
 ./gradlew assembleDebug
 ./gradlew installDebug          # phone attached
 ./gradlew testDebugUnitTest     # crypto, payload, state and log-record unit tests

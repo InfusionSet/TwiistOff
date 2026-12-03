@@ -45,6 +45,30 @@ class StatusPushesTest {
         assertTrue(kotlin.math.abs(l.lastLoopCompleteUnixSeconds!! - logged) <= 5)
         assertEquals(0, l.notificationAudioBits)
         assertFalse(l.looksIdle)
+        assertEquals("green", l.ringColorName)
+        assertEquals("N/A", l.grayReasonName)
+        assertEquals("completed", l.calculationStageName)
+    }
+
+    @Test
+    fun `loopStatus - every 27-byte offset decodes, no reserved byte on the wire`() {
+        // Synthetic: notice 0x0102, alert 0x0304, urgent 0x0506, workout on, pre-meal off, override start
+        // 0x01020304, 60 min, 90-140 mg/dL, last loop 0, audio 0x01.
+        val p = hex("00030100" + "0201" + "0403" + "0605" + "01" + "00" + "04030201" + "3c00" + "2823" + "b036" + "00000000" + "01")
+        assertEquals(27, p.size)
+        val l = StatusPushes.decodeLoopStatus(p)
+        assertEquals("Waiting for Glucose", l.grayReasonName)
+        assertEquals("calculating", l.calculationStageName)
+        assertEquals(0x0102, l.noticeBits)
+        assertEquals(0x0304, l.alertBits)
+        assertEquals(0x0506, l.urgentAlertBits)
+        assertEquals(true, l.workoutPresetActive)
+        assertEquals(false, l.preMealActive)
+        assertEquals(0x01020304L, l.targetOverrideStartPumpSeconds)
+        assertEquals(60, l.targetOverrideMinutes)
+        assertEquals(9000, l.targetOverrideLowE2)
+        assertEquals(14000, l.targetOverrideHighE2)
+        assertEquals(1, l.notificationAudioBits)
     }
 
     @Test

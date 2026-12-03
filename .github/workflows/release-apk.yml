@@ -1,0 +1,108 @@
+name: Release APK
+
+# When a release tag vX.Y.Z is pushed (or a release is published): write that version into gradle.properties,
+# build and unit-test the app, attach TwiistOff-X.Y.Z.apk (+ .sha256) to the GitHub release for the tag (creating
+# the release from the matching CHANGELOG.md entry if it doesn't exist yet), then commit gradle.properties to main so
+# a checkout of main builds with the released version.
+#
+# The APK is debug-signed with a key generated on the build machine: Android will not install it over a build signed
+# with a different key (including your own local builds). Uninstalling first also removes the app's stored settings
+# and pump key, so note those before you switch.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to (re)build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Version from the tag, into gradle.properties
+        run: |
+          VERSION="${TAG#v}"
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Tag $TAG is not vX.Y.Z"; exit 1
+          fi
+          CODE=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
+          set_prop() { grep -q "^$1=" gradle.properties && sed -i "s/^$1=.*/$1=$2/" gradle.properties || echo "$1=$2" >> gradle.properties; }
+          set_prop twiistoffVersionName "$VERSION"
+          set_prop twiistoffVersionCode "$CODE"
+          cp gradle.properties "$RUNNER_TEMP/gradle.properties"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Building TwiistOff $VERSION (versionCode $CODE)"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Android platform
+        run: sdkmanager "platforms;android-37"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and unit-test
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug testDebugUnitTest
+
+      - name: Name the APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/TwiistOff-$VERSION.apk"
+          sha256sum "dist/TwiistOff-$VERSION.apk" | tee "dist/TwiistOff-$VERSION.apk.sha256"
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          # The entry for this release is the first "## " section of CHANGELOG.md at the tag.
+          awk 'BEGIN{n=0} /^## /{n++; if(n==2) exit} n==1' CHANGELOG.md > notes.md
+          TITLE="$(head -n1 notes.md | sed 's/^## //')"
+          tail -n +2 notes.md > body.md
+          echo "TITLE=${TITLE:-TwiistOff $VERSION}" >> "$GITHUB_ENV"
+
+      - name: Create the release if needed, attach the APK
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TITLE ($TAG)" --notes-file body.md --verify-tag
+          fi
+          gh release upload "$TAG" "dist/TwiistOff-$VERSION.apk" "dist/TwiistOff-$VERSION.apk.sha256" --clobber
+
+      - name: Commit the version to main
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          for key in twiistoffVersionName twiistoffVersionCode; do
+            line="$(grep "^$key=" "$RUNNER_TEMP/gradle.properties")"
+            grep -q "^$key=" gradle.properties && sed -i "s/^$key=.*/$line/" gradle.properties || echo "$line" >> gradle.properties
+          done
+          if git diff --quiet -- gradle.properties; then
+            echo "main already has version $VERSION"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Version $VERSION (from tag $TAG)" -- gradle.properties
+          git push origin main

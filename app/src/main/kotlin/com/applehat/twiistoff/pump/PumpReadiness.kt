@@ -95,13 +95,20 @@ data class PumpReadiness(
     /** Informational: active alerts / notices (they do not block delivery). */
     val notes: List<String>,
     val commandPath: CommandPath,
+    /** A temp basal is running (a 0 U/h or 0 % temp delivers nothing but is not "basal stopped"). */
+    val tempBasalActive: Boolean = false,
+    /** Minutes left on the running temp basal. */
+    val tempBasalRemainingMin: Int? = null,
 ) {
     /** One line; starts with "NOT READY" whenever [canDeliver] is false (the UI colours on that prefix). */
     val verdict: String
         get() {
             val head = when {
                 !canDeliver -> "NOT READY: " + blockers.joinToString("; ")
-                isDelivering -> "CAN DELIVER; delivering basal %.2f U/h".format((basalRateUe2 ?: 0) / 100.0)
+                isDelivering -> "CAN DELIVER; delivering basal %.2f U/h".format((basalRateUe2 ?: 0) / 100.0) +
+                    if (tempBasalActive) " (temp basal" + (tempBasalRemainingMin?.let { ", $it min left" } ?: "") + ")" else ""
+                tempBasalActive -> "CAN DELIVER; zero temp basal running" +
+                    (tempBasalRemainingMin?.let { ", $it min left" } ?: "") + " (no insulin until it ends or is stopped)"
                 else -> "CAN DELIVER; NOT delivering (basal stopped - startBasal to resume)"
             }
             return if (notes.isEmpty()) head else head + " | " + notes.joinToString("; ")
@@ -131,12 +138,17 @@ data class PumpReadiness(
             if (ps and ProtocolStatus.PUMP_STATE_CASSETTE_CHANGE_MODE != 0) {
                 blockers += "cassette-change mode (0x0400) - cleared only by a pump reboot"
             }
+            val cfg = s.configurationState
+            val configured = cfg == null || cfg == PumpConditions.CONFIGURED
+            if (!configured) {
+                blockers += "pump not configured (configurationState 0x%04X) - Configure pump writes this app's settings".format(cfg)
+            }
             val alarm = s.alarmBits ?: 0
             if (alarm != 0) {
                 blockers += "ALARM " + ProtocolStatus.alarmText(alarm, s.alarmCode) +
                     if (s.alarmResetSupported == true) " (alarmReset available)" else ""
             }
-            val pumpReady = therapyReady && alarm == 0 && ps and ProtocolStatus.PUMP_STATE_CASSETTE_CHANGE_MODE == 0
+            val pumpReady = therapyReady && configured && alarm == 0 && ps and ProtocolStatus.PUMP_STATE_CASSETTE_CHANGE_MODE == 0
             if (s.commandPath.blocksTherapy) blockers += "command path: " + s.commandPath.label
             if ((s.alertBits ?: 0) != 0) notes += "alerts: " + PumpMessages.labels(PumpMessages.alerts(s.alertBits))
             if ((s.noticeBits ?: 0) != 0) notes += "notices: " + PumpMessages.labels(PumpMessages.notices(s.noticeBits))
@@ -150,6 +162,8 @@ data class PumpReadiness(
                 blockers = blockers,
                 notes = notes,
                 commandPath = s.commandPath,
+                tempBasalActive = s.tempBasalActive,
+                tempBasalRemainingMin = s.tempBasalDurationRemainingMin,
             )
         }
 
@@ -189,5 +203,29 @@ data class PumpReadiness(
             }
             return Result.success(st to "stored")
         }
+    }
+}
+
+/**
+ * When an `e5332023` notification means the pump re-keyed the session (so the app must re-arm before the
+ * next command), as opposed to our own arm handshake touching that characteristic. Pure; unit-tested.
+ */
+object RekeyRule {
+    /** Notifications this soon after an arm finished are treated as part of that arm. */
+    const val ARM_ECHO_WINDOW_MS = 3_000L
+
+    fun isRekey(
+        armed: Boolean,
+        arming: Boolean,
+        msSinceArm: Long,
+        armedMaterialHex: String?,
+        notifiedHex: String,
+        pathAlreadyHeld: Boolean,
+    ): Boolean = when {
+        !armed || arming || pathAlreadyHeld -> false
+        msSinceArm in 0 until ARM_ECHO_WINDOW_MS -> false
+        notifiedHex.length < 40 -> false
+        armedMaterialHex != null && armedMaterialHex.equals(notifiedHex, ignoreCase = true) -> false
+        else -> true
     }
 }

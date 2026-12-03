@@ -60,11 +60,14 @@ object TempBasalPayload {
     /**
      * `0x8101` value: percent of the programmed basal pattern, duration minutes.
      *
-     * Percent range is **not** measured on this firmware (only 50 % and an observed
-     * 120 % are known-good). Not exposed by TwiistOff's UI/API; kept for completeness and tests.
+     * The pump accepts **0-200 %** and refuses 201 % and above with `0x13EE` (range check; the NACK debug
+     * fields carry duration, percent, max basal and the programmed rate). 0 % is a zero temp basal.
      */
+    const val MIN_PERCENT = 0
+    const val MAX_PERCENT = 200
+
     fun modifyValue(percent: Int, durationMinutes: Int): ByteArray {
-        require(percent in 1..500) { "Temp basal percent must be 1-500 % (measured-good: 50 and 120)" }
+        require(percent in MIN_PERCENT..MAX_PERCENT) { "Temp basal percent must be 0-200 % (the pump refuses 201 % and above)" }
         require(durationMinutes in MIN_DURATION_MINUTES..MAX_DURATION_MINUTES) {
             "Temp basal duration must be %d-%d minutes (the pump refused this duration)"
                 .format(MIN_DURATION_MINUTES, MAX_DURATION_MINUTES)

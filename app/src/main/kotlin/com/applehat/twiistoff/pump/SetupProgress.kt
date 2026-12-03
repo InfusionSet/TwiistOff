@@ -30,10 +30,20 @@ class SetupProgress {
         val primeCompleted: Boolean = false,
         /** 0x8100 startBasal was accepted this session. */
         val basalStartSent: Boolean = false,
+        /** When startBasal was accepted (a start counts as done only until the next status shows the rate). */
+        val basalStartAtMs: Long = 0L,
         /** Optional cannula fill started/stopped/skipped this session. */
         val cannulaFillHandled: Boolean = false,
         /** Last verifyTherapySettings attempt answered 00 (settings-mismatch detour shown by the wizard). */
         val therapyVerifyMismatch: Boolean = false,
+        /** Last verifyTherapySettings answer: true = 01 (match), false = 00, null = none this session. */
+        val lastVerifyMatch: Boolean? = null,
+        /** Per-setting result of the last Configure / settings write (what landed on the pump). */
+        val configureReport: List<SettingWriteResult> = emptyList(),
+        /** The operator started a new-cassette set-up (see [PairingFlow.Input.newCassette]). */
+        val newCassette: Boolean = false,
+        /** Recovery choices and sent commands (shared by the recovery wizards and REST). */
+        val recovery: RecoveryChoices = RecoveryChoices(),
         /** Last stage action executed, e.g. "FILL" or "BASAL". */
         val lastAction: String? = null,
         /** Which driver executed it: "ui" or "rest" (so the operator can see what is in effect). */
@@ -79,6 +89,9 @@ class SetupProgress {
         _state.value = Progress(
             registrationState = keep.registrationState,
             registrationAcknowledged = keep.registrationAcknowledged,
+            newCassette = keep.newCassette,
+            recovery = keep.recovery,
+            configureReport = keep.configureReport,
             lastAction = "RESET",
             lastSource = "system",
             lastResult = reason,
@@ -86,3 +99,30 @@ class SetupProgress {
         )
     }
 }
+
+/** One settings write and what the pump answered. */
+data class SettingWriteResult(
+    val setting: PumpSettings.Setting,
+    /** "accepted", "NACK <name>", "outcome unknown", "not sent: <reason>". */
+    val outcome: String,
+    val accepted: Boolean,
+    val valueHex: String,
+)
+
+/** The operator's answers in the recovery wizards, and the recovery commands this app has sent. */
+data class RecoveryChoices(
+    /** Which wizard these belong to (a [PumpConditions.Recovery] name or "BATTERY_CHANGE"). */
+    val wizard: String? = null,
+    /** "Same cassette or new one?": true = same, false = new, null = not answered. */
+    val sameCassette: Boolean? = null,
+    /** "Line fixed or set changed?": true = line fixed, false = infusion set changed, null = not answered. */
+    val lineFixed: Boolean? = null,
+    /** stopBasal accepted in this recovery. */
+    val basalStopped: Boolean = false,
+    /** batteryChange 0x8805 (or cassetteChange 0x8804 on older firmware) accepted in this recovery. */
+    val changeCommandSent: Boolean = false,
+    /** alarmReset 0x0D00 accepted in this recovery (the pump restarts). */
+    val alarmResetSent: Boolean = false,
+    /** resetCount when this recovery began; a higher value means the pump has restarted since. */
+    val resetCountAtStart: Int? = null,
+)

@@ -40,4 +40,17 @@ object MtuPolicy {
 
     /** Whether [granted] is enough for the command channel. */
     fun isUsable(granted: Int?): Boolean = granted == REQUIRED
+
+    /**
+     * The MTU to use when an MTU request on a link has **failed**, given the value an earlier request already
+     * negotiated on the same link ([alreadyNegotiated], null if none). Returns that value when it equals
+     * [requested], else null (the failure stands).
+     *
+     * Why: the ATT MTU exchange happens once per connection. Android 12+ answers a repeat request from its cache,
+     * but Android 11 and older send it to the pump again, and the pump rejects it (GATT status 4,
+     * `GATT_INVALID_PDU`). So on Android 11 the second request (e.g. the one inside arm, after the Device tab
+     * already set 247) fails even though the link is at 247.
+     */
+    fun afterFailedRequest(requested: Int, alreadyNegotiated: Int?): Int? =
+        alreadyNegotiated?.takeIf { it == requested }
 }

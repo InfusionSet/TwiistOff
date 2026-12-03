@@ -30,9 +30,9 @@ object BolusPayload {
     fun build(units: String, nowMs: Long = System.currentTimeMillis()): ByteArray =
         buildUe2(((units.toDoubleOrNull() ?: 0.0) * 100.0).toInt().coerceIn(0, 0xFFFF), nowMs)
 
-    fun buildUe2(ue2: Int, nowMs: Long = System.currentTimeMillis()): ByteArray {
+    fun buildUe2(ue2: Int, nowMs: Long = System.currentTimeMillis(), bgE2: Int = 0): ByteArray {
         val out = ByteArray(17)
-        put16(out, 0, 0)                       // glucoseValue
+        put16(out, 0, bgE2)                    // glucoseValue (0 = none; a BG makes the pump log 0x0082, category 3)
         put16(out, 2, 0)                       // recommendedBolus
         put16(out, 4, ue2)                     // normalBolus (delivered)
         put16(out, 6, 0x0025)                  // activeInsulin (captured default 0.37 U)
@@ -44,6 +44,35 @@ object BolusPayload {
         out[14] = ((secs shr 16) and 0xFF).toByte()
         out[15] = ((secs shr 24) and 0xFF).toByte()
         out[16] = 0                            // targetOverrideActive
+        return out
+    }
+
+    /** `performSimpleMealCalculator` 0x8401 value. */
+    const val MEAL_OPCODE = 0x8401
+
+    /**
+     * Meal calculator bolus (`0x8401`, 23 bytes after the therapy number): bg mg/dL x100 | carbs (whole g) |
+     * recommended | normal (delivered) | extended | extendedMinutes | activeInsulin | targetLow | targetHigh |
+     * calcTime u32 (2008 epoch) | override u8. The pump logs the meal as `0x007E` (its event id is the meal id,
+     * also returned in the `0x8481` reply) and assigns the bolus category: carbs only 2, BG + carbs 4.
+     */
+    fun buildMealUe2(ue2: Int, bgE2: Int, carbsGrams: Int, nowMs: Long = System.currentTimeMillis()): ByteArray {
+        val out = ByteArray(23)
+        put16(out, 0, bgE2)
+        put16(out, 2, carbsGrams)
+        put16(out, 4, 0)
+        put16(out, 6, ue2)
+        put16(out, 8, 0)
+        put16(out, 10, 0)
+        put16(out, 12, 0)
+        put16(out, 14, 0x2328)
+        put16(out, 16, 0x2328)
+        val secs = (nowMs / 1000L) - EPOCH_2008_SECONDS
+        out[18] = (secs and 0xFF).toByte()
+        out[19] = ((secs shr 8) and 0xFF).toByte()
+        out[20] = ((secs shr 16) and 0xFF).toByte()
+        out[21] = ((secs shr 24) and 0xFF).toByte()
+        out[22] = 0
         return out
     }
 

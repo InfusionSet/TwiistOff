@@ -23,10 +23,10 @@
 
   | type | layout (LE) | notes |
   |---|---|---|
-  | `0x0059` bolus started (11 B) | `requested u16 \| bolusId u16 \| mealID u32 \| carbs u16 \| BolusCategory u8` | |
-  | `0x005A` bolus **stopped early** (16 B) | `delivered u16 \| requested u16 \| bolusId u16 \| BolusCategory u8 \| partOfDual u8 \| duration_s u16 \| mealID u32 \| carbs u16` | **the delivered amount of a stopped bolus comes from here**; status zeroes its bolus fields on a reboot |
+  | `0x0059` bolus started (11 B) | `requested u16 \| bolusId u16 \| carbs g u16 \| mealId u16 \| u16 0 \| BolusCategory u8` | the meal id is the event id of that meal's `0x007E` record |
+  | `0x005A` bolus **stopped early** (16 B) | `delivered u16 \| requested u16 \| bolusId u16 \| BolusCategory u8 \| partOfDual u8 \| duration_s u16 \| carbs g u16 | mealId u16 | u16 0\| carbs u16` | **the delivered amount of a stopped bolus comes from here**; status zeroes its bolus fields on a reboot |
   | `0x005B` bolus completed (16 B) | same as `0x005A`, `delivered == requested` | |
-  | `BolusCategory` | 5 `manualBolus` (every `0x8400`/`0x8401`), 1 `oneButtonBolus` (pump button) | 2–4 not yet seen; also status byte 76 |
+  | `BolusCategory` | 5 `manualBolus` (a calculator bolus with no BG and no carbs), 1 `oneButtonBolus` (pump button), 3 BG only, 2 carbs only, 4 BG + carbs | the pump derives it from the calculator fields; also status byte 76 |
   | `0x0004` alarm (14 B) | `alarmBit u16 \| infoCode u16 \| char[8] display id \| pad` | `106-9411 Cassette Not Attached` (`baseDetached`), `108-6100 Line Blocked` (`occlusion`) |
   | `0x0003` alert (15 B) | `value1 u16 \| value2 u16 \| alertID u8 \| char[8] display id \| pad` | `409-0003 Interrupted Bolus` (`bolusStopped`), `409-0006 Pump Inactive` (`pumpIdle`) |
   | `0x0099` notice (12 B) | `noticeID u16 \| char[8] display id \| pad` | `509-0004 System Time Updated` (`utcTimeChanged`) |
@@ -130,6 +130,13 @@
   | `0x8100` start basal | 4 × `0x0089` + `0x0051` + `0x00E2 0100` + `0x0053` + `0x007C` (+ `0x0084 4000` when `pumpIdle` clears) |
   | `0x820A` cannula fill | `0x005F` … `0x0061` |
   | `0x8400` / `0x8401` bolus | `0x004A` / `0x004B` + `0x0059` … `0x005A` or `0x005B` |
+  | a calculator bolus with a BG / with carbs | `0x0082` (BG mg/dL×100, calc time) / `0x007E` (carbs g×100, 180, meal time; its event id is the meal id), before `0x0059` |
+  | `0x8202` stop cannula fill | `0x0060` = `delivered u16 \| requested u16 \| id u16` |
+  | `0x0400` clear pump alert | `0x0084` = the cleared alert mask |
+  | temp basal ran to its end / `0x8104` cancel | `0x0058` = minutes completed / `0x0057 0000`; a 0 % temp also writes one `0x0065` |
+  | `0x8009` pump loop on / off | `0x00E1` (byte 0 = on 1 / off 0), `0x00E2` 9; the loop's decision `0x00F2` = `rate u16 \| minutes u16 \| programmed u16 \| u16`; off: `0x00F4` |
+  | walk-away timeout expires | `0x0003` alert bit 4 `noRemoteInterface` (`409-0004`) |
+  | link drop / session armed again | `0x003A` / `0x0039` (empty markers) |
   | alarm stop (cassette removed / line blocked) | `0x0027` (cassette removal only) + `0x0004` + `0x00E2 0200` + `0x0052` + `0x00E2 0000` + `0x0053` + `0x007C` (+ `0x005A` + `0x0003` if a bolus was running) |
 
   Every reboot writes the same boot set within one second: `0x0100`, `0x00E5`, `0x007C`, `0x0033`,
@@ -141,3 +148,7 @@
   and rebuilds the 42-byte verification record byte-for-byte
   (`pump/SettingsLogReader.kt`). Caveats: the newest block can be thousands of records back;
   boot blocks can be zeroed; a few fields only appear in write-echo records.
+- **The boot records are not a restart marker.** The pump writes the same set (and a daily block:
+  `0x0054`, `0x0068`, `0x0097`, `0x00EA`–`0x00EF`, `0x0066`, `0x0014`, `0x0102`) at its local midnight with no
+  restart (`resetCount` unchanged). Detect a restart from `resetCount` and the status-seq restart, never from
+  these records.

@@ -2,13 +2,48 @@
 
 Each entry is one published snapshot of TwiistOff. Newest first.
 
+## Snapshot 2 — 2026-12-03
+
+The docs site has moved to <https://applehat.github.io/TwiistOff/> (this repository is now `applehat/TwiistOff`).
+Bench hardware only, never a person.
+
+**New in the app:**
+
+- **Reconnects and re-arms by itself at start-up.** If the app has a remembered pump and a stored key, it connects,
+  arms and checks readiness on launch. A switch on the Menu page (and `POST /setup/auto-reconnect?enabled=`) turns it
+  off, and it turns itself off when the pump no longer matches the stored session, so a fresh pairing isn't fought.
+- **Recovery wizards** for the common pump states (cassette change, alarms, a pump that rebooted), started from the
+  status banner. Each starts from the pump's actual state and walks the physical steps.
+- **Pump settings:** configure all settings in one step, edit a single setting, rewrite all, export and import, and
+  verify against the pump (`verifyTherapySettings` must answer `01` before basal is accepted).
+- **Blocking rules:** commands the pump would refuse in its current state are greyed out with the reason.
+- **Clearer loop warnings:** the on-pump loop can run with no CGM attached, and can set a high basal rate from
+  calculator BG and carbs alone. The settings and adjust pages now say so.
+
+**Docs:** the driver pages cover the cassette starting volume (`0x8002` sets the fill volume, accepted while basal runs),
+delivery limits (`0x800A` is refused while basal runs), more history-log records, and reconnecting after the app
+restarts.
+
+**Known issues:**
+
+- After a pump reboot (for example clearing a "Cassette Not Attached" alarm), the app can re-arm more than once and end
+  up with commands going unanswered, while status keeps updating. Resume basal then fails without a reason on screen.
+  Workaround: re-arm on the same link (`POST /pump/arm` with your key), then verify. A fix is in progress.
+- "Configure pump" and "rewrite all" report one failure on a delivering pump, because the pump refuses the delivery-limits
+  write while basal runs. The other settings are written and verify still answers `01`.
+
+**Download:** releases now have a ready-built `TwiistOff-X.Y.Z.apk` attached (debug build, with the REST bridge). See
+[build and install](docs/using/build-and-install.md) for the signing-key caveat before installing it over another build.
+
+**Tests:** all 302 unit tests pass.
+
 ## Snapshot 1 — 2026-12-03
 
 The first public release of TwiistOff: a proof-of-concept Android driver and bench-testing app for the
 Sequel Twiist pump, plus protocol documentation learned from one pump on an off-body saline bench.
 Bench hardware only, never a person.
 
-**Docs site:** <https://applehat.github.io/TwiistOff-public/>. *Using TwiistOff* covers build, install,
+**Docs site:** <https://applehat.github.io/TwiistOff/>. *Using TwiistOff* covers build, install,
 pairing and setup, bench testing, self-diagnosis, the REST API and troubleshooting; *Writing a driver*
 covers BLE and session, crypto and transport, status fields, alarms and NACKs, setup and recovery,
 delivery, log records, the command catalogue and the state model. The same pages are readable on
@@ -34,7 +69,7 @@ GitHub under [`docs/`](docs/index.md).
 **Not solved:** obtaining a pump's key (LTSS) other than by registering the pump with the official app;
 getting the pump to adopt a newly written provisioning blob; extended bolus; cannula fill and a handful
 of other commands whose shape is known but not yet tested. See the
-[status page](https://applehat.github.io/TwiistOff-public/status/).
+[status page](https://applehat.github.io/TwiistOff/status/).
 
 Unit tests run on synthetic key material; decrypted pump telemetry and log records are used as test
 vectors. No pump keys, serial numbers or captures are included. Build and all 210 unit tests pass

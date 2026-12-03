@@ -12,6 +12,17 @@
 - A **real device**: emulators do not provide a usable Bluetooth radio.
 - Optional: `adb` on a computer, for installing, logcat and the debug REST bridge.
 
+## Download a release APK
+
+Each [release](https://github.com/applehat/TwiistOff/releases) has `TwiistOff-X.Y.Z.apk` attached (with a
+`.sha256` file), built from that release's tag by GitHub Actions. It is a debug build, so it includes the
+REST bridge. Install it with `adb install TwiistOff-X.Y.Z.apk` or by opening it on the phone.
+
+Each release APK is signed with a key generated on the build machine. Android will not install it over a
+build signed with a different key, including an earlier release or your own local build (see the
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE` note below). Before you switch, note your pump's key and settings:
+uninstalling clears them.
+
 ## Build
 
 Point Gradle at your SDK with a `local.properties` file in the repository root (it is gitignored —
@@ -30,6 +41,9 @@ Then:
 ```
 
 Or open the folder in Android Studio and run the `app` configuration.
+
+The app version comes from `gradle.properties` (`twiistoffVersionName`, `twiistoffVersionCode`). Releasing a
+version writes it there on `main`, so a build of `main` reports the latest released version, the same as its APK.
 
 - If your shell's default `java` is older than 17, set `JAVA_HOME` to a 17+ JDK for the Gradle run
   (Android Studio ships a suitable JetBrains Runtime).

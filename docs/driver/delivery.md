@@ -12,12 +12,12 @@ All verified on an off-body saline bench. Amounts below are what the pump report
 | `startBasal` | 0x8100 | ✅ Verified | Therapy; therapy number + 42-byte record |
 | `stopBasal` | 0x8103 | ✅ Verified | drops basal to zero |
 | `temporaryOverrideBasal` | 0x8102 | ✅ Verified | **absolute U/h** temp basal; verified live 2026-11-30 end to end (the driver primitive) |
-| `temporaryModifyBasal` | 0x8101 | 🟡 Partial | **percent** temp basal; verified live 2026-11-30 but only 50 % / 120 % confirmed — full range ⛔ TBD |
+| `temporaryModifyBasal` | 0x8101 | ✅ Verified | **percent** temp basal, **0–200 %** of the basal pattern; 201 % and above refused `0x13EE` |
 | `stopTempBasal` | 0x8104 | ✅ Verified | cancels either form; verified live 2026-11-30 |
 | Bolus calculator / deliver | 0x8400 | ✅ Verified | **the calculator message is also the delivery command** |
 | `stopNormalBolus` | 0x8200 | ✅ Verified | stops an in-flight normal bolus |
 | `stopExtendedBolus` | 0x8201 | 🧪 Identified | not yet exercised. Extended-bolus *start* is ⛔ TBD (not built) |
-| `stopCannulaFillBolus` | 0x8202 | 🧪 Identified | stop a running cannula fill; identified 2026-11-30, **not yet exercised on the bench** |
+| `stopCannulaFillBolus` | 0x8202 | ✅ Verified | stops a running cannula fill (answers `0x8282`; a no-op when nothing runs). The fill itself is capped at **0.70 U** (0.71 U and above are refused `0x13EE`) |
 | `startCannulaFill` | 0x820A | 🧪 Identified | Therapy; volume UE2 (e.g. 0.70 U = `0x0046`); not yet sent by TwiistOff on the bench |
 
 ### Temporary basal (0x8102 absolute / 0x8101 percent / 0x8104 stop) — verified live 2026-11-30
@@ -40,7 +40,7 @@ Measured pump limits (outside → NACK `0x13EE` `NackRangeCheckFailed`):
 | Field | Accepted | Refused (measured) | NACK debug fields |
 |-------|----------|--------------------|-------------------|
 | absolute rate | **0.00** (special zero rate) or **0.10–22.00 U/h** | 0.01–0.09 U/h, 22.01+ U/h | `debug1` = duration, `debug2` = rate, `debug3` = 2200 (max basal rate) |
-| percent | 50 % and 120 % accepted (range not mapped) | — | — |
+| percent | **0–200 %** of the programmed pattern (0 % is a zero temp basal) | 201 % and above | duration, percent, max basal rate and the programmed rate |
 | duration | **30–1440 minutes** | 29, 1441 minutes | `debug1` = duration, `debug2` = rate, `debug3` = 2200 |
 
 Behaviour measured on the bench:
@@ -56,6 +56,13 @@ Behaviour measured on the bench:
   down each pump minute and the pump logs the same end-of-temp-basal records as a cancel
   (`0x00E2`, `0x0057`, then `0x0053`/`0x007C` with mode 1). *Measured mid-run and after expiry on
   2026-11-30.*
+- **Zero temp basal:** a 0 % or 0 U/h temp basal is still a running temp basal (bytes 46–51 set) with
+  a basal rate of 0 — no insulin until it ends or is cancelled. Report it as a zero temp basal, not as
+  "basal stopped": TwiistOff's readiness says "CAN DELIVER; zero temp basal running, N min left" and a
+  warning banner says the same.
+
+TwiistOff: the Adjust page sets either form (U/h, or % of the pattern), and `POST /pump/temp-basal`
+takes `rate=` or `percent=`. Both are checked against the limits above before anything is sent.
 
 `pumpStatus` during a temp basal (verified values):
 
@@ -83,6 +90,19 @@ For a driver, **0x8102 is the useful primitive**: automated-delivery apps comman
 rate, and that is exactly this opcode — no percent math layer and no need to know the programmed
 pattern rate. Verified: 0.50 U/h for 30 minutes on a 2.00 U/h pattern delivered 0.50 U/h and returned
 to 2.00 U/h after cancel.
+
+### The pump's own closed loop
+
+With the closed loop on (`setClosedLoop 0x8009` = 1) the pump **doses by itself, even with no CGM
+attached**, and can set a high basal rate from calculator BG and carbs alone. Any delivery a driver commands then lands on top
+of the pump's own decisions. Check the loop flag (`pumpStatus` byte 44, [Status fields](status-fields.md))
+before every delivery command, and keep the loop setting written off.
+
+TwiistOff keeps the loop **off** in its stored settings and writes it with every configure. While the
+status says the loop is on, every delivery start TwiistOff offers is blocked — start basal, temp
+basal, bolus and cannula fill, in the app, in the set-up and recovery routes, and in
+`POST /pump/temp-basal` — with **LOOP OFF** as the one-tap fix. Turning the loop on asks for a
+confirmation first. The raw command routes (`/pump/command`, `/pump/command-token`) are not gated.
 
 ### Bolus payload (0x8400)
 

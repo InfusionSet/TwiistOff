@@ -164,6 +164,12 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         val lastReboot: String? = null,
         /** Summary of the most recent therapy command outcome (accepted / NACK / OUTCOME UNKNOWN). */
         val lastTherapyOutcome: String? = null,
+        /** Pump RIS messages version from `e5332001` (major * 1000 + minor, e.g. 13076 = 13.76); null until seen. */
+        val risMessagesVersion: Int? = null,
+        /** `e5332001` operating mode: 0 = bootloader, 1 = full application. */
+        val risOperatingMode: Int? = null,
+        /** Wall-clock ms of the last `e5332023` session re-key notification; null if none this session. */
+        val lastRekeyAtMs: Long? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -257,6 +263,17 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     private val rebootDetector = RebootDetector()
     private val rearmInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /** True while [arm] runs: an `e5332023` notification then belongs to our own handshake. */
+    @Volatile
+    private var arming = false
+
+    /** When the last [arm] finished, and the session material it read (to tell a real re-key from an echo). */
+    @Volatile
+    private var armedAtMs = 0L
+
+    @Volatile
+    private var armedRisHex: String? = null
+
     init {
         scope.launch {
             ble.notifications.collect { onNotification(it) }
@@ -304,6 +321,32 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
      * prevents - a previous session reported as fresh after an app reinstall).
      */
     suspend fun arm(ltssHex: String, afterReboot: Boolean = false): State {
+        arming = true
+        try {
+            val st = armInner(ltssHex, afterReboot)
+            if (st.armed) {
+                // Remember the armed pump so the app can reconnect to it by itself on the next start.
+                ble.status.value.let { runCatching { ble.prefs.rememberPump(it.address, it.name) } }
+                readRisVersions()
+            }
+            return _state.value
+        } finally {
+            arming = false
+            armedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Best-effort read of the pump's RIS version block on `e5332001` (plain GATT read, five u16). It
+     * feeds the firmware gates ([RisGate]); a failed read leaves the version unknown (nothing gated).
+     */
+    private suspend fun readRisVersions() {
+        val key = keyFor("e5332001") ?: return
+        val v = ble.read(key).getOrNull()?.let { RisGate.decode(it) } ?: return
+        _state.value = _state.value.copy(risMessagesVersion = v.messages, risOperatingMode = v.operatingMode)
+    }
+
+    private suspend fun armInner(ltssHex: String, afterReboot: Boolean): State {
         // A re-arm that follows a pump reboot (automatic, or a manual POST /pump/arm while the path is
         // held) must end "unproven" until a read-only command is answered (docs/driver/ble-and-session.md §2).
         val prev = _state.value
@@ -351,6 +394,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
             return failArm("e5332023 short read (${ris.size})")
         }
         val startSeq = ByteBuffer.wrap(ris, 16, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+        armedRisHex = ris.copyOf(20).toHex()
         val ch = TwiistChannel(ltss, salt, ris.copyOf(16), startSeq)
         session.channel = ch
         session.appSeq = startSeq
@@ -427,6 +471,20 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         }
     }
 
+    /**
+     * An `e5332023` notification is a re-key when the session is armed, no arm of ours is running or
+     * just finished (our own handshake touches that characteristic), the material differs from what the
+     * arm read, and the path is not already being re-armed.
+     */
+    private fun isRekey(value: ByteArray): Boolean = RekeyRule.isRekey(
+        armed = _state.value.armed,
+        arming = arming || rearmInProgress.get(),
+        msSinceArm = System.currentTimeMillis() - armedAtMs,
+        armedMaterialHex = armedRisHex,
+        notifiedHex = value.copyOf(minOf(value.size, 20)).toHex(),
+        pathAlreadyHeld = _state.value.commandPath.afterReboot,
+    )
+
     /** Called from the status handler when [RebootDetector] reports a pump reboot. */
     private fun onPumpReboot(reason: String) {
         Timber.tag("PUMP").w("pump reboot detected: %s", reason)
@@ -450,10 +508,28 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
             return
         }
         if (!ev.characteristicKey.contains("e533201c")) {
-            // e5332001 / e5332022 / e5332023 / e5332025: contents not yet characterised. Record them;
-            // never act on them. (e5332023 is the session-material characteristic: a notification
-            // there mid-session means a new salt/start seq: a re-key, docs/driver/ble-and-session.md §2.1.)
-            observer.record(rawObservation(ev, channel, null))
+            when {
+                // e5332001: the RIS version block (five u16). Re-announced when the pump restarts.
+                channel == "e5332001" -> {
+                    RisGate.decode(ev.value)?.let { v ->
+                        _state.value = _state.value.copy(risMessagesVersion = v.messages, risOperatingMode = v.operatingMode)
+                    }
+                    observer.record(rawObservation(ev, channel, "RIS versions (messages, events, operating mode)"))
+                }
+                // e5332023: new session material from the pump (16 bytes + u32 starting sequence). The pump
+                // re-keys the session when it restarts without dropping the link; commands under the old
+                // session go unanswered. Hold therapy and re-arm on this link at once, instead of waiting
+                // for the status-seq restart (docs/driver/ble-and-session.md §2.1).
+                channel == "e5332023" -> {
+                    val rekey = isRekey(ev.value)
+                    observer.record(rawObservation(ev, channel, if (rekey) "session re-keyed by the pump: re-arming" else "session material (own arm)"))
+                    if (rekey) {
+                        _state.value = _state.value.copy(lastRekeyAtMs = ev.timeMs)
+                        onPumpReboot("the pump re-keyed the session (e5332023 notification)")
+                    }
+                }
+                else -> observer.record(rawObservation(ev, channel, null))
+            }
             Timber.tag("PUMP").i("OBSERVE %s %dB %s".format(channel, ev.value.size, ev.value.toHex()))
             return
         }
@@ -688,6 +764,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         val s = _state.value
         val outcome = when {
             session.channel == null -> TherapyOutcome.Failed(opcode, null, "not armed")
+            opcode in RisGate.UNSUPPORTED -> TherapyOutcome.Failed(opcode, null, UNSUPPORTED_TEXT.format(opcode))
             opcode == ALARM_RESET_OPCODE && PumpReadiness.alarmResetRefusal(s) != null ->
                 TherapyOutcome.Failed(opcode, null, PumpReadiness.alarmResetRefusal(s)!!)
             s.commandPath.blocksTherapy ->
@@ -1133,8 +1210,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 IllegalStateException("session is not armed - connect and arm the pump first (POST /pump/arm)"),
             )
         }
-        // The pump's own closed loop can dose on its own; do not layer a temp basal on top of it.
-        if (_state.value.closedLoopEnabled == true) {
+        // The pump's own closed loop can dose on its own; do not layer a temp basal on top of it. A stop is never refused.
+        if (_state.value.closedLoopEnabled == true && opcode != TempBasalPayload.OPCODE_STOP_TEMP) {
             return Result.failure(
                 IllegalStateException(
                     "the pump's closed loop is ENABLED (pumpStatus byte 44 = 0) - it can dose on its own; " +
@@ -1572,6 +1649,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
 
     /** [command] body; the caller holds [commandMutex]. */
     private suspend fun commandLocked(opcode: Int, payload: ByteArray, timeoutMs: Long): Result<TwiistChannel.Frame> {
+        if (opcode in RisGate.UNSUPPORTED) return Result.failure(IllegalArgumentException(UNSUPPORTED_TEXT.format(opcode)))
         val ch = session.channel ?: return Result.failure(IllegalStateException("not armed"))
         val seq = session.appSeq
         val frame = ch.buildFrame(seq, opcode, payload)
@@ -1716,6 +1794,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     private fun ByteArray.toHex(): String = joinToString("") { "%02X".format(it) }
 
     private companion object {
+        const val UNSUPPORTED_TEXT = "0x%04X is not sent: this pump refuses it as an invalid command. Silence a sounding alarm with silenceAlarms 0x0700; clear alerts and notices with 0x0400 / 0x0402."
         /**
          * How long the pump may take to stream the first frame sealed with a freshly armed session.
          * Live status broadcasts arrive every ~5 s and the first one follows the arm write almost

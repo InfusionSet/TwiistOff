@@ -48,6 +48,19 @@ class MtuPolicyTest {
     }
 
     @Test
+    fun aRejectedRepeatRequestKeepsTheValueAlreadyNegotiated() {
+        // Android 11: the link is already at 247, the repeat request is rejected by the pump.
+        assertEquals(247, MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = 247))
+    }
+
+    @Test
+    fun aRejectedFirstOrDifferentRequestStillFails() {
+        assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = null))
+        assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = 23))
+        assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = 185))
+    }
+
+    @Test
     fun describeAlwaysCarriesTheRequirement() {
         assertEquals("MTU 247 (required: 247)", MtuPolicy.describe(247))
         assertTrue(MtuPolicy.describe(null).contains("unknown"))

@@ -1,6 +1,15 @@
 package com.applehat.twiistoff
 
+import android.Manifest
 import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.applehat.twiistoff.pump.AutoReconnect
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import com.applehat.twiistoff.ble.PumpBleManager
 import com.applehat.twiistoff.bridge.RestBridge
 import com.applehat.twiistoff.pump.PumpHistoryStore
@@ -56,10 +65,50 @@ class TwiistOffApp : Application() {
         pumpSettings = com.applehat.twiistoff.pump.SettingsStore(this)
         pumpLink = PumpLink(bleManager, pumpHistory)
         setupRunner = com.applehat.twiistoff.pump.SetupRunner(bleManager, pumpLink, pumpSettings)
+        autoReconnect = AutoReconnect(
+            setupRunner.reconnectSteps { hasBlePermissions(this) },
+            CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        )
         if (BuildConfig.DEBUG) {
-            restBridge = RestBridge(bleManager, pumpLink, pumpHistory, setupRunner).also { it.start() }
+            restBridge = RestBridge(bleManager, pumpLink, pumpHistory, setupRunner, autoReconnect).also { it.start() }
         }
         Timber.i("TwiistOff ${BuildConfig.VERSION_NAME} started; bench use only, never connect to a person")
+        // A previous session (a remembered pump and its stored key): reconnect and re-arm by itself.
+        // Link set-up only; nothing that changes delivery or settings is sent.
+        // A key stored by a build that did not yet remember pumps: adopt the one bonded pump. Checked at
+        // the first start only, so a pump forgotten later is not adopted again.
+        val adoptionPending = !bleManager.prefs.pumpAdoptionChecked
+        bleManager.prefs.pumpAdoptionChecked = true
+        if (adoptionPending && bleManager.prefs.lastPumpAddress.isBlank()) {
+            AutoReconnect.adoptBonded(
+                com.applehat.twiistoff.pump.PairingFlow.ltssHexValid(bleManager.prefs.ltss),
+                bleManager.bond.bondedAddresses(),
+            )?.let { (address, name) ->
+                bleManager.prefs.rememberPump(address, name)
+                Timber.i("start-up reconnect: remembered the bonded pump (stored key, no pump remembered yet)")
+            }
+        }
+        val d = autoReconnect.onStartup()
+        Timber.i("start-up reconnect: ${if (d.run) "running" else "not run"} (${d.reason})")
+    }
+
+    /**
+     * Reconnects and re-arms the remembered pump: at start-up, from the Reconnect button and from
+     * `POST /setup/reconnect`. Shared by the UI and the REST bridge.
+     */
+    lateinit var autoReconnect: AutoReconnect
+        private set
+
+    companion object {
+        /** The runtime permissions a connect needs on this API level. */
+        fun hasBlePermissions(ctx: Context): Boolean {
+            val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+            } else {
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            return perms.all { ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED }
+        }
     }
 }
 

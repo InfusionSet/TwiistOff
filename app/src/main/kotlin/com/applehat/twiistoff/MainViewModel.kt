@@ -72,6 +72,57 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun storedLtss(): String = ble.prefs.ltss
 
+    // ---- Automatic reconnect (start-up; the same runner as POST /setup/reconnect) ------------
+
+    val autoReconnect: com.applehat.twiistoff.pump.AutoReconnect = (app as TwiistOffApp).autoReconnect
+    val reconnectState: StateFlow<com.applehat.twiistoff.pump.AutoReconnect.State> = autoReconnect.state
+
+    private val _autoReconnectEnabled = MutableStateFlow(ble.prefs.autoReconnect)
+    val autoReconnectEnabled: StateFlow<Boolean> = _autoReconnectEnabled.asStateFlow()
+
+    private val _autoReconnectOffReason = MutableStateFlow(ble.prefs.autoReconnectOffReason)
+    /** Why the start-up reconnect turned itself off (the pump did not match the stored session); blank otherwise. */
+    val autoReconnectOffReason: StateFlow<String> = _autoReconnectOffReason.asStateFlow()
+
+    /** Re-read the setting: REST and the reconnect itself (when it turns itself off) change it too. */
+    private fun refreshAutoReconnect() {
+        _autoReconnectEnabled.value = ble.prefs.autoReconnect
+        _autoReconnectOffReason.value = ble.prefs.autoReconnectOffReason
+    }
+
+    private val _rememberedPump = MutableStateFlow(setupRunner.rememberedPump())
+    /** The remembered pump (address, name), or null. Refreshed when the link arms or the pump is forgotten. */
+    val rememberedPump: StateFlow<Pair<String, String?>?> = _rememberedPump.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            pumpLink.state.collect { if (it.armed) _rememberedPump.value = setupRunner.rememberedPump() }
+        }
+        viewModelScope.launch { reconnectState.collect { refreshAutoReconnect() } }
+    }
+
+    /** The Reconnect button: reconnect and re-arm the remembered pump now. */
+    fun reconnectNow() {
+        autoReconnect.start("ui").onFailure { _lastResult.value = "reconnect: ${it.message}" }
+    }
+
+    fun cancelReconnect() = autoReconnect.cancel("stopped from the app")
+
+    /** The start-up reconnect on/off (either way clears a "turned itself off" reason). */
+    fun setAutoReconnect(enabled: Boolean) {
+        ble.prefs.autoReconnect = enabled
+        refreshAutoReconnect()
+        if (!enabled) autoReconnect.cancel("automatic reconnect turned off")
+        setupRunner.progress.record("ui", "auto-reconnect", "automatic reconnect at start-up turned ${if (enabled) "on" else "off"}")
+    }
+
+    /** Forget this pump: no more automatic reconnects to it (the key and the bond stay). */
+    fun forgetPump() {
+        autoReconnect.cancel("pump forgotten")
+        setupRunner.forgetPump("ui").onSuccess { _lastResult.value = it }
+        _rememberedPump.value = setupRunner.rememberedPump()
+    }
+
     fun saveLtss(v: String) { ble.prefs.ltss = v }
 
     /**
@@ -107,6 +158,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnectPump() {
+        autoReconnect.cancel("disconnected")
         setupRunner.resetStages("disconnect")
         pumpLink.reset()
         _pumpResult.value = "pump link reset"
@@ -138,9 +190,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _pumpResult.value = "$name: " + (r.getOrNull() ?: r.exceptionOrNull()?.message ?: "failed")
     }
 
-    fun setupScan() = runSetup("scan") { setupRunner.scan("ui") }
-    fun setupConnect(address: String?) = runSetup("connect") { setupRunner.connect(address, "ui") }
-    fun setupBond(pin: String?) = runSetup("bond") { setupRunner.bond(pin, status.value.address, "ui") }
+    fun setupScan() = runSetup("scan") { stopAutoForManual(); setupRunner.scan("ui") }
+    fun setupConnect(address: String?) = runSetup("connect") { stopAutoForManual(); setupRunner.connect(address, "ui") }
+    fun setupBond(pin: String?) = runSetup("bond") { stopAutoForManual(); setupRunner.bond(pin, status.value.address, "ui") }
+
+    /** A manual scan / connect / bond takes over the link: stop a running automatic reconnect (the setting stays). */
+    private fun stopAutoForManual() = autoReconnect.cancel("stopped: a manual scan, connect or bond took over")
     fun setupArm(ltssHex: String) = runSetup("arm") { setupRunner.arm(ltssHex, "ui") }
     fun setupSelfCheck() = runSetup("selfcheck") { setupRunner.observeSelfCheck("ui") }
     fun setupProbeRegistration() = runSetup("registration-detect") {
@@ -170,6 +225,121 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setupSkipCannulaFill() {
         val r = setupRunner.skipCannulaFill("ui")
         _pumpResult.value = "skip-cannula-fill: " + (r.getOrNull() ?: r.exceptionOrNull()?.message ?: "failed")
+    }
+
+    // ---- Therapy settings, configure, recovery (all through SetupRunner, like REST) ------------
+
+    /** The app's stored settings (the one copy) and which of them are not yet written to the pump. */
+    val pumpSettings: StateFlow<com.applehat.twiistoff.pump.PumpSettings> = settings.state
+    val unwrittenSettings: StateFlow<Set<com.applehat.twiistoff.pump.PumpSettings.Setting>> = settings.unwritten
+
+    /** Ticks every 2 s so stale-status checks and conditions re-evaluate without a new status. */
+    private val clock = kotlinx.coroutines.flow.flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            kotlinx.coroutines.delay(2_000)
+        }
+    }
+
+    /** Live pump conditions (the blocking table), shared by the banners, the gates and the wizards. */
+    val conditions: StateFlow<com.applehat.twiistoff.pump.PumpConditions.Result> =
+        combine(ble.status, pumpLink.state, settings.state, clock) { _, _, _, _ -> setupRunner.conditions() }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.applehat.twiistoff.pump.PumpConditions.Result(emptyList()))
+
+    /** Store [next] and write the setting(s) that changed, then re-verify. */
+    fun applySettings(next: com.applehat.twiistoff.pump.PumpSettings) =
+        runSetup("settings") { setupRunner.applySettings(next, "ui").map { it.summary } }
+
+    /** Write the settings marked "not written yet", then re-verify. */
+    fun writeUnwrittenSettings() =
+        runSetup("settings") { setupRunner.writeStored(settings.unwritten.value, "ui").map { it.summary } }
+
+    /** Configure pump: write all 20 stored settings, then re-verify. */
+    fun configurePump() = runSetup("configure") { setupRunner.configure("ui").map { it.summary } }
+
+    fun verifySettings() = runSetup("verify") {
+        setupRunner.verify("ui").map { if (it) "verify 01: the pump holds this app's settings" else "verify 00: the pump's settings differ from this app's" }
+    }
+
+    /** Replace the app's record without writing to the pump (a preset); the changes show as unwritten. */
+    fun loadSettingsPreset(preset: com.applehat.twiistoff.pump.PumpSettings, name: String) {
+        val changed = settings.replace(preset)
+        _pumpResult.value = "settings: loaded $name in the app (${changed.size} setting(s) changed, not written to the pump yet)"
+    }
+
+    fun exportSettingsJson(): String = settings.exportJson()
+
+    /** Import an export (from another phone); nothing is written to the pump until you write or verify. */
+    fun importSettingsJson(text: String): Result<com.applehat.twiistoff.pump.PumpSettings> =
+        settings.importJson(text).also { r ->
+            _pumpResult.value = r.fold(
+                onSuccess = { "settings imported into the app; verify, or write them to the pump" },
+                onFailure = { "import failed: ${it.message}" },
+            )
+        }
+
+    fun setupBasalAt(rateUe2PerHour: Int?, setPattern: Boolean) =
+        runSetup("basal") { setupRunner.basal(rateUe2PerHour, "ui", setPattern) }
+
+    fun beginNewCassette() {
+        val r = setupRunner.beginNewCassette("ui")
+        _pumpResult.value = "new cassette: " + (r.getOrNull() ?: r.exceptionOrNull()?.message)
+    }
+
+    fun beginRecovery(kind: com.applehat.twiistoff.pump.RecoveryWizards.Kind) {
+        setupRunner.beginRecovery(kind.name, "ui")
+    }
+
+    fun recoveryChoice(sameCassette: Boolean? = null, lineFixed: Boolean? = null) {
+        val r = setupRunner.recoveryChoice(sameCassette, lineFixed, "ui")
+        _pumpResult.value = r.getOrNull() ?: r.exceptionOrNull()?.message
+    }
+
+    fun alarmReset() = runSetup("alarm reset") { setupRunner.alarmReset("ui") }
+    fun silenceAlarms() = runSetup("silence") { setupRunner.silenceAlarms("ui") }
+    fun batteryChange() = runSetup("battery change") { setupRunner.batteryChange("ui") }
+    fun cassetteChange() = runSetup("cassette change") { setupRunner.cassetteChange("ui") }
+    fun adjustCassetteVolume(volumeUe2: Int) = runSetup("cassette volume") { setupRunner.adjustCassetteVolume(volumeUe2, "ui") }
+    fun clearAlert(mask: Int) = runSetup("clear alert") { setupRunner.clearAlert(mask, "ui") }
+    fun clearNotice(mask: Int) = runSetup("clear notice") { setupRunner.clearNotice(mask, "ui") }
+    fun rearm() = runSetup("re-arm") { setupRunner.rearm("ui") }
+    fun calculatorBolus(ue2: Int, bgE2: Int, carbsGrams: Int) =
+        runSetup("calculator bolus") { setupRunner.calculatorBolus(ue2, bgE2, carbsGrams, "ui") }
+    fun storeLtss(hex: String) = runSetup("key") { setupRunner.storeLtss(hex, "ui") }
+    fun armStored() = runSetup("arm") { setupRunner.arm(null, "ui") }
+
+    /** A therapy command sent once, with an optional explicit therapy number (REST `/pump/command-token`). */
+    fun therapyCommand(opcode: Int, valueHex: String, therapyNumber: Int?) = viewModelScope.launch(Dispatchers.IO) {
+        val value = parseHex(valueHex) ?: run { _pumpResult.value = "invalid value hex"; return@launch }
+        val o = pumpLink.sendTherapy(opcode, value, therapyNumber = therapyNumber)
+        _pumpResult.value = when (o) {
+            is com.applehat.twiistoff.pump.TherapyOutcome.Accepted -> "0x%04X accepted: 0x%04X %s".format(opcode, o.frame.opcode, o.frame.payload.joinToString("") { "%02X".format(it) })
+            is com.applehat.twiistoff.pump.TherapyOutcome.Nacked -> o.description
+            is com.applehat.twiistoff.pump.TherapyOutcome.OutcomeUnknown -> o.summary
+            is com.applehat.twiistoff.pump.TherapyOutcome.Failed -> "not sent: " + o.reason
+        } + " (payload sent: " + (pumpLink.state.value.lastPayloadSent ?: "-") + ")"
+    }
+
+    /** Clear the observation rings and counters (no pump I/O). */
+    fun clearObserved() {
+        pumpLink.observer.clear()
+        _pumpResult.value = "observation log cleared"
+    }
+
+    /** A recovery wizard's plan, from the live state and the recorded choices. */
+    fun recoveryPlan(kind: com.applehat.twiistoff.pump.RecoveryWizards.Kind): List<com.applehat.twiistoff.pump.RecoveryWizards.Step> {
+        val p = setupRunner.progress.state.value
+        return com.applehat.twiistoff.pump.RecoveryWizards.plan(
+            kind,
+            com.applehat.twiistoff.pump.RecoveryWizards.Input(
+                connected = status.value.state == com.applehat.twiistoff.ble.LinkState.CONNECTED,
+                bonded = bondState.value == android.bluetooth.BluetoothDevice.BOND_BONDED,
+                ltssStored = com.applehat.twiistoff.pump.PairingFlow.ltssHexValid(ble.prefs.ltss),
+                state = pumpLink.state.value,
+                choices = p.recovery,
+                verifyMatch = p.lastVerifyMatch,
+            ),
+        )
     }
 
     // ---- Settings readback -------------------------------------------------------------------
@@ -202,45 +372,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---- Delivery stop (safety) ----------------------------------------------------------------
 
     /**
-     * Stop basal delivery: `stopBasal` (0x8103), a Therapy command whose payload is only the therapy
-     * number. Verified live 2026-11-30: basal rate went 2.00 U/h -> 0, answer 0x8183.
+     * Stop basal delivery: `stopBasal` (0x8103, therapy number only) through the shared
+     * [com.applehat.twiistoff.pump.SetupRunner.stopBasal] (same path as the REST route).
      */
-    fun stopBasal() = viewModelScope.launch(Dispatchers.IO) {
-        pumpLink.commandWithToken(0x8103, ByteArray(0)).fold(
-            onSuccess = { f -> _pumpResult.value = "stopBasal 0x%04X".format(f.opcode) },
-            onFailure = { e -> _pumpResult.value = "stopBasal failed: ${e.message}" },
-        )
-    }
+    fun stopBasal() = runSetup("stop basal") { setupRunner.stopBasal("ui") }
 
     /**
-     * Resume basal after a suspend: verify the therapy record (`verifyTherapySettings` 0x800F must
-     * answer 01) then `startBasal` (0x8100) with the same 42-byte record. Runs both in ONE coroutine
-     * so the two commands are serialised on the shared channel (firing them as separate launches would
-     * race on the pending-response channel). Reuses [PumpLink]; adds no protocol.
+     * Resume basal: verify (0x800F must answer 01) then startBasal (0x8100) with this app's settings,
+     * through [com.applehat.twiistoff.pump.SetupRunner.resumeBasal].
      */
-    fun resumeBasal() = viewModelScope.launch(Dispatchers.IO) {
-        val record = com.applehat.twiistoff.pump.TherapySettings.fullRecord(settings.values())
-        val verify = pumpLink.command(0x800F, record).getOrElse { e ->
-            _pumpResult.value = "resume basal: verify failed: ${e.message}"
-            return@launch
-        }
-        val ok = verify.opcode == 0x808F && verify.payload.isNotEmpty() && verify.payload[0].toInt() == 1
-        if (!ok) {
-            _pumpResult.value = "resume basal REFUSED: verify (0x800F) did not answer 01 - the pump's stored " +
-                "settings differ from the app's record. Open Set Up -> therapy settings, write/confirm them, then retry."
-            return@launch
-        }
-        pumpLink.commandWithToken(0x8100, record).fold(
-            onSuccess = { f ->
-                _pumpResult.value = if (f.opcode == 0xFF80) {
-                    "resume basal NACK: " + com.applehat.twiistoff.protocol.ProtocolStatus.describeNack(f.payload)
-                } else {
-                    "resume basal: startBasal accepted (0x%04X); confirm basalRate in the next status".format(f.opcode)
-                }
-            },
-            onFailure = { e -> _pumpResult.value = "resume basal: startBasal failed: ${e.message}" },
-        )
-    }
+    fun resumeBasal() = runSetup("resume basal") { setupRunner.resumeBasal("ui") }
 
     /**
      * Stop a running bolus: `stopNormalBolus` (0x8200), Therapy command, payload = therapy number.
@@ -255,8 +396,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Stop a running cannula fill: `stopCannulaFillBolus` (0x8202), a Therapy command whose payload
-     * is only the therapy number. **Not yet exercised on the bench**, so
-     * treat "the pump answered" as success and confirm the effect in the next status/history.
+     * is only the therapy number. Verified on the bench (answers 0x8282; a no-op when nothing runs);
+     * confirm the delivered volume in the next status / History (log record 0x0060).
      */
     fun stopCannulaFill() = viewModelScope.launch(Dispatchers.IO) {
         pumpLink.commandWithToken(0x8202, ByteArray(0)).fold(
@@ -301,6 +442,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     else ->
                         "Pump answered (0x%04X); waiting for the next status broadcast to confirm".format(c.responseOpcode)
                 }
+            },
+            onFailure = { e -> _tempBasalResult.value = "Temp basal NOT set: ${e.message}" },
+        )
+    }
+
+    /** Percent temp basal (`0x8101`, 0-200 % of the programmed pattern; 0 % = zero temp). */
+    fun setTempBasalPercent(percent: Int, durationMinutes: Int) = viewModelScope.launch(Dispatchers.IO) {
+        _tempBasalResult.value = "Sending temp basal..."
+        pumpLink.setTempBasalPercent(percent, durationMinutes).fold(
+            onSuccess = { c ->
+                _tempBasalResult.value = c.observed?.let { o ->
+                    "Temp basal %d %% for %d min: the pump reports %.2f U/h, %d min left".format(percent, durationMinutes, o.basalRateUe2 / 100.0, o.remainingMinutes)
+                } ?: "Pump answered (0x%04X); waiting for the next status to confirm".format(c.responseOpcode)
             },
             onFailure = { e -> _tempBasalResult.value = "Temp basal NOT set: ${e.message}" },
         )
@@ -401,23 +555,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val settingsCheck: StateFlow<String?> = _settingsCheck.asStateFlow()
 
     /**
-     * Ask the pump to compare its stored therapy settings against the app's record:
-     * `verifyTherapySettings` (0x800F, Simple command, 42-byte record, no prefix). `01` means every
-     * field matches; `00` means at least one differs. This is the closest thing to a settings readback
-     * for the full record (there is no getter).
+     * Ask the pump whether its stored settings equal this app's record (`verifyTherapySettings` 0x800F):
+     * `01` = match, `00` = differ. There is no settings read-back; this is the check.
      */
     fun confirmSettings() = viewModelScope.launch(Dispatchers.IO) {
-        val record = com.applehat.twiistoff.pump.TherapySettings.fullRecord(settings.values())
-        pumpLink.command(0x800F, record).fold(
-            onSuccess = { f ->
-                _settingsCheck.value = when {
-                    f.opcode != 0x808F -> "unexpected answer 0x%04X".format(f.opcode)
-                    f.payload.isEmpty() -> "empty answer"
-                    f.payload[0].toInt() == 1 -> "Pump matches the app's settings"
-                    else -> "MISMATCH - the pump's stored settings differ from the app"
-                }
-            },
-            onFailure = { e -> _settingsCheck.value = "check failed: ${e.message}" },
+        _settingsCheck.value = setupRunner.verify("ui").fold(
+            onSuccess = { if (it) "Pump matches the app's settings (verify 01)" else "MISMATCH (verify 00): the pump's stored settings differ from the app's" },
+            onFailure = { "check failed: ${it.message}" },
         )
     }
 
@@ -544,7 +688,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * and with a therapy-number prefix for startBasal (0x8100, Therapy command).
      */
     fun therapyDigestHex(): String =
-        com.applehat.twiistoff.pump.TherapySettings.fullRecord(settings.values())
+        settings.current().verifyRecord()
             .joinToString("") { "%02X".format(it) }
 
     /** Send a raw frame payload (no token), e.g. getPumpIdentification or getLogRecord. */
@@ -598,7 +742,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _lastResult.value = if (ok) "PIN sent to Android; waiting for the pump to finish bonding" else "PIN could not be sent (see Log)"
     }
     fun cancelPin() = ble.bond.cancelPin()
-    fun startBond() { status.value.address?.let { ble.bond.startBond(it) } }
+    fun startBond() { stopAutoForManual(); status.value.address?.let { ble.bond.startBond(it) } }
     fun forgetBond() {
         val addr = status.value.address ?: return
         val ok = ble.bond.forgetBond(addr)
@@ -819,7 +963,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun buildClipboardText(): String = withContext(Dispatchers.IO) { SessionExport.buildForClipboard(ble) }
 
     fun setShowAll(v: Boolean) { _showAll.value = v }
-    fun startScan() = ble.startScan()
+    fun startScan() { stopAutoForManual(); ble.startScan() }
     fun stopScan() = ble.stopScan()
 
     /**
@@ -828,8 +972,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * reinstall restarts the process while the pump link is up). Without that recycle the pump keeps
      * serving the previous protocol session and arming reports the old salt as a fresh session.
      */
-    fun connect(address: String) = viewModelScope.launch { ble.connectAndAwait(address) }
-    fun disconnect() = ble.disconnect()
+    fun connect(address: String) = viewModelScope.launch { stopAutoForManual(); ble.connectAndAwait(address) }
+    fun disconnect() {
+        autoReconnect.cancel("disconnected")
+        ble.disconnect()
+    }
     fun selectWriteTarget(c: GattCharacteristicModel) { _writeTarget.value = c.key }
     fun subscribe(key: String) = ble.subscribe(key)
     fun unsubscribe(key: String) = ble.unsubscribe(key)

@@ -96,17 +96,25 @@ object EventTypes {
         0x003F to "Prime complete",
         // Alarm context and boot (§5.2-§5.3, §6).
         0x0027 to "Alarm marker",
-        0x0084 to "Alert cleared (hyp)",
-        0x00E2 to "Delivery state (hyp)",
+        0x0084 to "Alerts cleared",
+        0x00E2 to "Basal delivery state",
         0x00E5 to "Time zone",
         0x0008 to "Pump serial",
-        0x0007 to "Boot record (hyp)",
+        // Written after every restart AND in the pump's local-midnight settings snapshot (no restart then):
+        // detect a restart from resetCount, never from these records.
+        0x0007 to "Boot / daily record (hyp)",
+        // Temp basal and the pump's own loop.
+        0x0058 to "Temp basal completed",
+        0x0065 to "Zero-rate temp marker",
+        0x00E1 to "Pump closed loop switched",
+        0x00F2 to "Pump loop override started",
+        0x00F4 to "Pump loop override ended",
     )
 
     /** Records the pump writes that are not user-facing history events. */
     private val RAW_NAMES: Map<Int, String> = mapOf(
-        0x0039 to "Heartbeat",
-        0x003A to "Heartbeat (session)",
+        0x0039 to "Session started (hyp)",
+        0x003A to "Link dropped (hyp)",
         0x0096 to "10-min snapshot",
         0x010B to "Engineering snapshot (hyp)",
     )
@@ -131,7 +139,7 @@ object EventTypes {
     fun family(type: Int): Family = when (type) {
         0x0051, 0x0052, 0x0059, 0x005A, 0x005B, 0x005C, 0x005D, 0x005E,
         0x005F, 0x0060, 0x0061, 0x006E, 0x0079, 0x007C, 0x0053, 0x0055, 0x0056, 0x0057,
-        0x0077, 0x0075, 0x003D, 0x0064, 0x003E, 0x003F, 0x00E2,
+        0x0077, 0x0075, 0x003D, 0x0064, 0x003E, 0x003F, 0x00E2, 0x0058, 0x0065, 0x00E1, 0x00F2, 0x00F4,
         -> Family.Delivery
         0x004A, 0x004B, 0x004C, 0x004D, 0x010B, 0x0081, 0x0102,
         0x009F, 0x0090, 0x0093, 0x0094, 0x00E9, 0x00E4, 0x00DF, 0x008E, 0x0086, 0x0106, 0x0018,
@@ -222,31 +230,37 @@ object EventTypes {
         fun units(v: Int) = amount(v) + " U"
         fun rate(v: Int) = "%.2f U/h".format(Locale.US, v / 100.0)
         fun hexOf(from: Int = 0) = data.drop(from).joinToString("") { "%02X".format(it) }
-        fun mealCarbs(mealAt: Int, carbsAt: Int): String {
-            val meal = u32(mealAt)
+        fun mealCarbs(carbsAt: Int, mealAt: Int): String {
             val carbs = u16(carbsAt)
-            return (if (meal != 0L) ", meal id $meal" else "") + (if (carbs != 0) ", carbs $carbs" else "")
+            val meal = u16(mealAt)
+            return (if (carbs != 0) ", carbs $carbs g" else "") + (if (meal != 0) ", meal id $meal" else "")
         }
         return when (type) {
-            // ---- Bolus family (§2.1, verified on 40 records) -------------------------------------
-            // 0x0059 (11 B): requested u16 | bolusId u16 | mealID u32 | carbs u16 | BolusCategory u8
+            // ---- Bolus family (§2.1, verified on 40 records + 3 calculator boluses) ----------------
+            // 0x0059 (11 B): requested u16 | bolusId u16 | carbs g u16 | mealId u16 | u16 0 | BolusCategory u8.
+            // The meal id is the event id of that meal's 0x007E record.
             0x0059 -> if (data.size < 11) "Bolus ${units(u16(0))} started" else
-                "Bolus ${u16(2)} started: ${units(u16(0))}, ${bolusCategoryShort(u8(10))}" + mealCarbs(4, 8)
+                "Bolus ${u16(2)} started: ${units(u16(0))}, ${bolusCategoryShort(u8(10))}" + mealCarbs(4, 6)
             // 0x005A ended early / 0x005B completed (16 B): delivered u16 | requested u16 | bolusId u16 |
-            // BolusCategory u8 | partOfDualBolus u8 | duration_s u16 | mealID u32 | carbs u16.
+            // BolusCategory u8 | partOfDualBolus u8 | duration_s u16 | carbs g u16 | mealId u16 | u16 0.
             // A stopped bolus's DELIVERED amount comes from here (status zeroes it on a reboot).
             0x005A -> if (data.size < 10) "Bolus stopped at ${units(u16(0))} of ${units(u16(2))}" else
                 "Bolus ${u16(4)} stopped: ${amount(u16(0))} of ${units(u16(2))}, ${bolusCategoryShort(u8(6))}" +
-                    ", after ${u16(8)} s" + (if (u8(7) != 0) ", part of a dual bolus" else "") + mealCarbs(10, 14)
+                    ", after ${u16(8)} s" + (if (u8(7) != 0) ", part of a dual bolus" else "") + mealCarbs(10, 12)
             0x005B -> if (data.size < 10) "Bolus ${units(u16(0))} delivered" else
                 "Bolus ${u16(4)} completed: " +
                     (if (u16(0) != u16(2)) "${amount(u16(0))} of ${units(u16(2))}" else units(u16(0))) +
                     ", ${bolusCategoryShort(u8(6))}, in ${u16(8)} s" +
-                    (if (u8(7) != 0) ", part of a dual bolus" else "") + mealCarbs(10, 14)
+                    (if (u8(7) != 0) ", part of a dual bolus" else "") + mealCarbs(10, 12)
+            // 0x0082 (12 B): BG mg/dL x100 u16 | calculator time u32 | 6 x 00 (a calculator bolus carried a BG).
+            0x0082 -> "Glucose %.0f mg/dL entered".format(Locale.US, u16(0) / 100.0)
+            // 0x007E (24 B): carbs g x100 u16 | u16 (180 seen) | meal time u32 | 16 x 00. Its event id is the meal id.
+            0x007E -> "Meal entered: %.2f g carbs".format(Locale.US, u16(0) / 100.0)
             0x005C, 0x005D, 0x005E -> "Extended bolus ${units(u16(0))}"
             // Cannula fill: 0x005F req u16 | id u16 | flag u8; 0x0061 delivered u16 | id u16 (§2.1).
             0x005F -> "Cannula fill ${units(u16(0))} started" + (if (data.size >= 4) " (id ${u16(2)})" else "")
-            0x0060 -> "Cannula fill stopped"
+            // 0x0060 (6 B): delivered u16 | requested u16 | id u16 (a fill stopped by 0x8202).
+            0x0060 -> if (data.size >= 6) "Cannula fill ${u16(4)} stopped: ${amount(u16(0))} of ${units(u16(2))}" else "Cannula fill stopped"
             0x0061 -> "Cannula fill ${units(u16(0))} delivered" + (if (data.size >= 4) " (id ${u16(2)})" else "")
 
             // ---- Basal ----------------------------------------------------------------------------
@@ -256,6 +270,14 @@ object EventTypes {
             0x0055 -> "Temp basal %s for %d min (absolute override)".format(rate(u16(0)), u16(2))
             0x0056 -> "Temp basal %d %% for %d min (percent modify)".format(u16(0), u16(2))
             0x0057 -> "Temp basal ended"
+            // 0x0058: u16 minutes completed (a temp basal that ran to its end; a cancel writes 0x0057).
+            0x0058 -> "Temp basal completed after ${u16(0)} min"
+            0x0065 -> "Zero-rate temp marker ${hexOf()}"
+            // 0x00E1: byte 0 = the pump loop on (1) / off (0).
+            0x00E1 -> "Pump closed loop ${if (u8(0) != 0) "ON" else "off"}"
+            // 0x00F2: the pump loop set an override: rate u16 | minutes u16 | programmed u16 | u16.
+            0x00F2 -> "Pump loop override ${rate(u16(0))} for ${u16(2)} min (programmed ${rate(u16(4))})"
+            0x00F4 -> "Pump loop override ended (${rate(u16(2))})"
             0x0053 -> "Basal state ${basalModeName(u16(2))} (${rate(u16(0))}, programmed ${rate(u16(4))})"
             0x007C -> {
                 val mode = u16(2)
@@ -266,8 +288,8 @@ object EventTypes {
                     "Basal rate ${rate(u16(0))} (${basalModeName(mode)})"
                 }
             }
-            // hyp: 1 at startBasal, 2 then 0 at an alarm stop (§6).
-            0x00E2 -> "Delivery state ${u16(0)} (hyp: 1 started, 2/0 alarm stop)"
+            // Basal delivery state (= the 0x007C mode): 0 stopped, 1 pattern, 2 alarm stop, 3 absolute temp, 6 percent temp, 9 / 11 the pump loop.
+            0x00E2 -> "Basal delivery state: ${basalModeName(u16(0))}"
 
             // ---- Alarms / alerts / notices (docs/driver/status-fields.md §5, §8) ---------------------------------
             // EV_ALARM (14 B): alarmBit u16 | infoCode u16 | char[8] display | pad
@@ -291,8 +313,8 @@ object EventTypes {
                 (displayCode(data, 2) ?: "509-%04d".format(a.bit)) + " $title (notice ${a.caseName})"
             }
             0x0027 -> "Alarm about to be logged"
-            // hyp: u16 alert mask cleared (0x0040 pumpIdle at a basal start).
-            0x0084 -> "Alerts cleared: ${ProtocolStatus.names(u16(0), ProtocolStatus.PUMP_ALERT_BITS)} (hyp)"
+            // u16 alert mask cleared by clearPumpAlert 0x0400 (or by the pump, e.g. pumpIdle 0x0040 at a basal start).
+            0x0084 -> "Alerts cleared: ${ProtocolStatus.names(u16(0), ProtocolStatus.PUMP_ALERT_BITS)}"
 
             // ---- Audio (§1, verified) ----------------------------------------------------------
             // 0x00E9 (2 B): quiet u8 | flag u8 (flag 1 on every write, 0 on boot records; meaning hyp)

@@ -17,6 +17,10 @@ import com.applehat.twiistoff.protocol.ProtocolStatus
 import com.applehat.twiistoff.protocol.PumpMessages
 import com.applehat.twiistoff.protocol.SetTimePayload
 import com.applehat.twiistoff.ui.safety.SafetyGate
+import com.applehat.twiistoff.pump.AutoReconnect
+import com.applehat.twiistoff.pump.PumpConditions
+import com.applehat.twiistoff.pump.RecoveryWizards
+import com.applehat.twiistoff.ui.nav.Routes
 
 /**
  * The cross-screen banner stack. Rendered above every page's content, so a running delivery's STOP
@@ -28,23 +32,80 @@ import com.applehat.twiistoff.ui.safety.SafetyGate
  * ([com.applehat.twiistoff.pump.PumpLink.State]), never an optimistic local timer.
  */
 @Composable
-fun BannerStack(vm: MainViewModel) {
+fun BannerStack(vm: MainViewModel, onNavigate: (String) -> Unit = {}) {
     val state by vm.pumpState.collectAsState()
+    val conditions by vm.conditions.collectAsState()
+
+    val reconnect by vm.reconnectState.collectAsState()
+    val autoOffReason by vm.autoReconnectOffReason.collectAsState()
 
     val banners = mutableListOf<@Composable () -> Unit>()
 
-    // Alarm — the most serious; acknowledging happens on the pump, so this is an alert, not a stop.
-    val alarm = state.alarmBits ?: 0
-    if (alarm != 0) {
+    // The start-up reconnect turned itself off because the pump no longer matched this phone's session
+    // (pairing mode, lost bond, key refused). Says why, and offers to turn it back on.
+    if (autoOffReason.isNotBlank()) {
         banners.add {
             Banner(
-                title = "Pump Alarm",
-                detail = ProtocolStatus.alarmText(alarm, state.alarmCode) + "\n\n" + PumpMessages.ALARM_MESSAGE,
-                container = MaterialTheme.colorScheme.error,
-                content = MaterialTheme.colorScheme.onError,
-            )
+                title = "Automatic reconnect turned itself off",
+                detail = "${autoOffReason.replaceFirstChar { it.uppercase() }}.\n" +
+                    "A fresh pairing can go ahead without the app reconnecting over it. Turn it back on once the pump " +
+                    "matches this phone's session again.",
+                container = MaterialTheme.colorScheme.tertiaryContainer,
+                content = MaterialTheme.colorScheme.onTertiaryContainer,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Button(onClick = { vm.setAutoReconnect(true) }) { Text("Turn back on") }
+                    Button(
+                        onClick = { vm.setAutoReconnect(false) },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                    ) { Text("Keep off") }
+                }
+            }
         }
     }
+
+    // The automatic reconnect (start-up, Reconnect button, REST): each stage while it runs, and a clear
+    // failure with a Reconnect button. While it shows, it stands in for "Not connected" / "Not armed".
+    val linkUp = !conditions.has(PumpConditions.Condition.NOT_CONNECTED) && !conditions.has(PumpConditions.Condition.NOT_ARMED)
+    val reconnectBanner = reconnect.running || (reconnect.phase == AutoReconnect.Phase.FAILED && !linkUp)
+    if (reconnectBanner) {
+        val failed = reconnect.phase == AutoReconnect.Phase.FAILED
+        banners.add {
+            Banner(
+                title = if (failed) "Reconnect failed" else "Reconnecting to the pump: " + reconnect.phase.label.lowercase(),
+                detail = listOfNotNull(
+                    reconnect.detail.takeIf { it.isNotBlank() },
+                    reconnect.attempt.takeIf { it > 0 && !failed }?.let { "Try $it of ${reconnect.maxAttempts}" },
+                ).joinToString("\n").ifBlank { null },
+                container = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer,
+                content = if (failed) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondaryContainer,
+            ) {
+                if (failed || reconnect.phase == AutoReconnect.Phase.BACKING_OFF) {
+                    Button(onClick = { vm.reconnectNow() }) { Text("Reconnect") }
+                } else {
+                    Button(onClick = { onNavigate(Routes.CONNECT) }) { Text("Details") }
+                }
+            }
+        }
+    }
+
+    // Readiness: every blocking or warning condition from the shared table, with its fix. A condition
+    // with a recovery wizard links to it; the stop banners below stay one tap.
+    conditions.active
+        .filter { it.severity != PumpConditions.Severity.INFO || it.condition == PumpConditions.Condition.NOTICE }
+        .filter { it.condition !in SHOWN_ELSEWHERE }
+        .filter { !reconnectBanner || it.condition !in LINK_CONDITIONS }
+        .forEach { a ->
+            val serious = a.severity == PumpConditions.Severity.BLOCKING
+            banners.add {
+                Banner(
+                    title = a.text,
+                    detail = a.action + if (a.condition == PumpConditions.Condition.ALARM) "\n" + PumpMessages.ALARM_MESSAGE else "",
+                    container = if (serious) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondaryContainer,
+                    content = if (serious) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondaryContainer,
+                ) { ConditionAction(vm, a, onNavigate) }
+            }
+        }
 
     // Running bolus — STOP BOLUS (0x8200).
     if (SafetyGate.bolusActive(state)) {
@@ -69,7 +130,7 @@ fun BannerStack(vm: MainViewModel) {
                 detail = vol,
                 container = MaterialTheme.colorScheme.tertiaryContainer,
                 content = MaterialTheme.colorScheme.onTertiaryContainer,
-            ) { StopInlineButton("Stop Prime") { vm.pumpCommand(0x8901, "") } }
+            ) { StopInlineButton("Stop Prime") { vm.setupStopPrime() } }
         }
     }
 
@@ -84,19 +145,6 @@ fun BannerStack(vm: MainViewModel) {
                 container = MaterialTheme.colorScheme.secondaryContainer,
                 content = MaterialTheme.colorScheme.onSecondaryContainer,
             ) { StopInlineButton("STOP TEMP") { vm.cancelTempBasal() } }
-        }
-    }
-
-    // Startup self-test — informational (the pump drives it; wait for 100%).
-    val selfTest = state.selfTestPercent
-    if (selfTest != null && selfTest in 1..99) {
-        banners.add {
-            Banner(
-                title = "Pump self-check: $selfTest%",
-                detail = "Startup self-test running — delivery is held until it reaches 100%.",
-                container = MaterialTheme.colorScheme.secondaryContainer,
-                content = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
         }
     }
 
@@ -135,4 +183,49 @@ private fun StopInlineButton(text: String, onClick: () -> Unit) {
             contentColor = MaterialTheme.colorScheme.onError,
         ),
     ) { Text(text) }
+}
+
+/** Conditions whose banner is the dedicated stop banner below (bolus, prime, temp basal). */
+private val SHOWN_ELSEWHERE = setOf(
+    PumpConditions.Condition.BOLUS_RUNNING,
+    PumpConditions.Condition.PRIMING,
+    PumpConditions.Condition.TEMP_BASAL_RUNNING,
+)
+
+/** Link conditions the reconnect banner stands in for while it shows. */
+private val LINK_CONDITIONS = setOf(
+    PumpConditions.Condition.NOT_CONNECTED,
+    PumpConditions.Condition.NOT_ARMED,
+    PumpConditions.Condition.NO_STATUS,
+)
+
+/** The one-tap fix for a condition banner: open its wizard, turn the loop off, resume, or clear. */
+@Composable
+private fun ConditionAction(vm: MainViewModel, a: PumpConditions.Active, onNavigate: (String) -> Unit) {
+    when (a.condition) {
+        PumpConditions.Condition.CLOSED_LOOP_ON -> StopInlineButton("LOOP OFF") {
+            vm.applySettings(vm.pumpSettings.value.copy(closedLoop = false))
+        }
+        PumpConditions.Condition.BASAL_STOPPED -> Button(onClick = { onNavigate(Routes.PUMP_MENU) }) { Text("Resume…") }
+        PumpConditions.Condition.ALERT -> Button(onClick = { vm.clearAlert((vm.pumpState.value.alertBits ?: 0) and PumpConditions.REATTACH_ALERT_MASK.inv() and 0xFFFF) }) { Text("Clear") }
+        PumpConditions.Condition.NOTICE -> Button(onClick = { vm.clearNotice(vm.pumpState.value.noticeBits ?: 0) }) { Text("Clear") }
+        PumpConditions.Condition.NO_CASSETTE, PumpConditions.Condition.NOT_PRIMED,
+        PumpConditions.Condition.REATTACH_CASSETTE,
+        -> Button(onClick = { onNavigate(Routes.SETUP) }) { Text("Set up") }
+        PumpConditions.Condition.NOT_CONNECTED, PumpConditions.Condition.NOT_ARMED ->
+            Button(onClick = { onNavigate(Routes.CONNECT) }) { Text("Connect") }
+        else -> {
+            val kind = when (a.recovery) {
+                PumpConditions.Recovery.ALARM -> RecoveryWizards.Kind.ALARM
+                PumpConditions.Recovery.CHANGE_MODE -> RecoveryWizards.Kind.CHANGE_MODE
+                PumpConditions.Recovery.REARM -> RecoveryWizards.Kind.REARM
+                PumpConditions.Recovery.NEW_PHONE -> RecoveryWizards.Kind.NEW_PHONE
+                PumpConditions.Recovery.CONFIGURE -> RecoveryWizards.Kind.CONFIGURE
+                else -> null
+            }
+            if (kind != null) {
+                Button(onClick = { vm.beginRecovery(kind); onNavigate(Routes.recovery(kind.name)) }) { Text("Fix…") }
+            }
+        }
+    }
 }

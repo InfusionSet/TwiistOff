@@ -38,6 +38,15 @@ frame layouts, delivery payloads and status decoding.
 - The `/pump/command` route reads `payload`; `/pump/command-token` reads `value` (both accept both now) —
   always check the echoed `payloadSent`.
 
+## The UI can do anything the REST API can
+
+Every REST capability needs a path in the app, so an operator holding the phone never has to fall back to
+REST. A multi-step or recovery procedure (cassette set-up, configure, alarm recovery, battery change,
+re-arm, a new phone) gets a **wizard page**: it starts from the pump's actual state, walks one step at a
+time, says what to do physically, and offers the real choices where the procedure branches (for example,
+same cassette or a new one). Wizards and REST routes share one code path (`SetupRunner` and friends), so
+they cannot drift apart. When you add a REST route, add its UI in the same change.
+
 ## Where things are
 
 | What | Where |

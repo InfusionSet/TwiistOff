@@ -6,7 +6,7 @@ reference. Everything here was learned from one pump unit on an off-body saline 
 
 > **⚠️ Bench hardware only.** Never connect TwiistOff to a pump that is attached to a person. Saline or
 > water only. TwiistOff is not a medical device. Read the full safety and legal disclaimer in the
-> [repository README](https://github.com/applehat/TwiistOff-public#readme) first.
+> [repository README](https://github.com/applehat/TwiistOff#readme) first.
 
 **Where things stand:** see the [status page](status.md) — what is verified, what is partial, and every
 known unknown (**TBD**).

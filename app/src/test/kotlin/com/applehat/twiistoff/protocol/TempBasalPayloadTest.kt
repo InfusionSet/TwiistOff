@@ -57,7 +57,9 @@ class TempBasalPayloadTest {
         // modifier 50. 120 % / 60 min is an observed 2026-11-26 frame shape.
         assertArrayEquals(bytes("32001E00"), TempBasalPayload.modifyValue(50, 30))
         assertArrayEquals(bytes("78003C00"), TempBasalPayload.modifyValue(120, 60))
-        assertThrows(IllegalArgumentException::class.java) { TempBasalPayload.modifyValue(0, 30) }
+        assertArrayEquals(bytes("00001E00"), TempBasalPayload.modifyValue(0, 30)) // 0 % = zero temp, accepted
+        assertArrayEquals(bytes("C8001E00"), TempBasalPayload.modifyValue(200, 30))
+        assertThrows(IllegalArgumentException::class.java) { TempBasalPayload.modifyValue(201, 30) }
         assertThrows(IllegalArgumentException::class.java) { TempBasalPayload.modifyValue(50, 10) }
     }
 

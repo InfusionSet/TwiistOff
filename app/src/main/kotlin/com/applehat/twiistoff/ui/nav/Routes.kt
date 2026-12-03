@@ -22,6 +22,12 @@ object Routes {
     const val HISTORY = "history"
     const val ADVANCED = "advanced"
 
+    // Set-up and recovery wizards.
+    const val RECOVERY = "recovery"
+    const val RECOVERY_ARG = "kind"
+    const val RECOVERY_WIZARD = "recovery/{$RECOVERY_ARG}"
+    fun recovery(kind: String) = "recovery/$kind"
+
     // Parameterised: the 48-slot pattern editor.
     const val PATTERN_ARG = "kind"
     const val PATTERN = "pattern/{$PATTERN_ARG}"

@@ -12,7 +12,7 @@ is the pump's only "screen".
 |--------|------|-------|
 | 0x0200 | `pumpStatus` | ~92–96 bytes; mode, alarms, alerts, battery, self-test, reservoir, therapy counters, closed-loop flag, bolus progress, priming, notices, … |
 | 0x8304 | `cgmStatus` | Presence alone does not mean a CGM is delivering: it also arrives as a 102-byte payload with no glucose data at all (an idle pattern); whether a pump that never had a CGM paired pushes it is unconfirmed (see [State model](state-model.md)). Layout: a 46-byte fixed part — `glucoseRate i16, glucoseValue u16, glucoseTimestamp u32, cgmAlertBitField u32, cgmUrgentAlertBitField u16`, eight u8 state fields, `warmupTimeRemaining_minutes u16, wearTimeRemaining_minutes u16, sensorErrorTimeCheck_minutes u16, manualGlucoseValue u16, manualGlucoseTimestamp u32`, two u8, `disqualifiedGlucoseInfo u16, currentCgmSequenceNumber u32, cgmNoticeBitfield u32, cgmGlucoseAlertValue u16` — then 56 bytes of strings (sensor id, provenance, transmitter firmware) whose split is ⛔ **TBD**. Not needed by a dumb-pump driver; TwiistOff stores it raw. |
-| 0x8705 | `loopStatus` | closed-loop state. 27-byte payload: 0 `ringColor`, 1 `ringGrayReason`, 2 `calculationStage`, 3 `loopError` (u8 each), 4–5 / 6–7 / 8–9 notice / alert / urgent-alert bitfields (u16), 10 / 11 workout / pre-meal active (u8), 12–15 target-override start (u32), 16–17 / 18–19 / 20–21 override duration / low / high (u16), 22–25 `lastLoopCompleteTime_UTC` (u32, 2008 epoch), 26 `notificationAudioBitField`. The class declares a `reserved` byte that is **not** on the wire. TwiistOff decodes bytes 0–3 and 22–26 (`protocol/StatusPushes.kt`). |
+| 0x8705 | `loopStatus` | closed-loop state; a 27-byte payload, layout below. |
 
 TwiistOff decrypts them. Answering each with `opcode + 0x80` on the next packet number is
 optional — a client that never answers status frames still works.
@@ -24,6 +24,42 @@ counter at bytes 16–19 (`getLogRecord 0x0502`). Other characteristics do carry
 (`e5332023` re-key, `e5332001` RIS block, `e5332025` RPC pushes — §1, §2.1). Responses echo the
 request's `seq`; pushes carry an independent per-connection counter in the same field.
 Push cadence is about every 5 s on an armed TwiistOff link; `GET /pump/observed` records the intervals.
+
+### `loopStatus` layout (0x8705)
+
+27 bytes, every offset known; there is no reserved byte on the wire. Little-endian.
+
+| Byte | Field |
+|------|-------|
+| 0 | `ringColor` (u8): 0 gray, 1 green |
+| 1 | `ringGrayReason` (u8): 0 Initializing, 1 Basal Idle, 2 Waiting for Loop Complete, 3 Waiting for Glucose, 4 N/A |
+| 2 | `calculationStage` (u8): 0 completed, 1 calculating |
+| 3 | `loopError` (u8) |
+| 4–5 / 6–7 / 8–9 | loop notice / alert / urgent-alert bit fields (u16) |
+| 10 / 11 | workout preset active / pre-meal preset active (u8) |
+| 12–15 | glucose target override start (u32, 2008 epoch) |
+| 16–17 / 18–19 / 20–21 | override duration (minutes) / override low / override high (u16; mg/dL × 100) |
+| 22–25 | `lastLoopCompleteTime_UTC` (u32, 2008 epoch) |
+| 26 | `notificationAudioBitField` (u8): what the loop is sounding, same bits as `pumpStatus` byte 91 |
+
+The layout was fitted on 2,342 pushes with the closed loop off, so the fields between byte 4 and byte
+21 were 0 throughout: decode them, but do not gate therapy on them. TwiistOff decodes every field
+(`protocol/StatusPushes.kt`); the Monitor page shows ring colour, gray reason and calculation stage.
+
+### RIS version block (`e5332001`)
+
+Not a status push but a GATT characteristic (read / indicate) that the pump re-announces when it
+restarts: 10 bytes, five `u16 LE` values.
+
+| Bytes | Field |
+|-------|-------|
+| 0–1 / 2–3 | RIS messages version, major / minor |
+| 4–5 / 6–7 | RIS events version, major / minor |
+| 8–9 | operating mode: 0 = bootloader, 1 = full application |
+
+Versions compare as `major × 1000 + minor` (13.76 → 13076). TwiistOff reads the block after every arm
+and on every indication, shows the messages version on the Monitor page and in Pump tools, and gates
+firmware-dependent commands on it ([Command catalogue](commands.md#firmware-gates)).
 
 ### `pumpStatus` field map (verified offsets)
 
@@ -43,7 +79,7 @@ Payload length is 92 bytes (one variant) or **96 bytes** (the variant this unit 
 | 32–35 / 36–37 | latest engineering event / number available |
 | 38–39 / 40 / 41 | cassette age (min) / insulin remaining % / net basal rate % (i8) |
 | 42–43 | `basalRate_UE2` (0.01 U/h) |
-| 44–45 | closedLoopLocked / reason bitfield. Both read a constant `1`/`1` across every captured state; TwiistOff reads byte 44 = 0 as "loop enabled", but a 0 has never been observed, so the meaning is ⛔ **TBD** (needs a bench A/B with the loop toggled) |
+| 44–45 | `closedLoopLocked` / reason bitfield. Byte 44 = **1 when the pump's closed loop is off, 0 when it is on** (seen on the bench when the loop was switched on and off); byte 45 reads 1 with the loop off, its bits are not mapped |
 | 46–47 / 48–49 / 50–51 | `tempBasalDurationRequested_minutes` / `tempBasalDurationRemaining_minutes` / `tempBasalModifier_percent` (0 for an absolute 0x8102 override) |
 | 52–57 | normal bolus / cannula-prime id, requested UE2, delivered UE2 |
 | 58–67 | extended bolus fields |
@@ -52,7 +88,7 @@ Payload length is 92 bytes (one variant) or **96 bytes** (the variant this unit 
 | 77–78 | one-button bolus state / volume |
 | 79 / 80–81 | priming status / prime volume UE2 |
 | 82–83 / 84–85 | `noticeBitfield` ([bit map](alarms-and-nacks.md#alarm-alert-and-notice-bits-pumpstatus)) / time offset (i16, minutes) |
-| 86–89 / 90 / 91 | configuration state (u32; `0x1FFF` = configured, `0` = unconfigured) / `alarmResetSupported` (1 while a resettable alarm is active — `alarmReset` is accepted only then) / `notificationAudioBitField` (`0x01` alert, `0x02` urgent alert, `0x04` alarm sounding; an unhandled `baseDetached` turned it 0 → 4 after exactly 10 min) |
+| 86–89 / 90 / 91 | configuration state (u32; `0x1FFF` = configured, `0` = unconfigured; TwiistOff blocks every delivery start until it reads `0x1FFF`) / `alarmResetSupported` (1 while a resettable alarm is active — `alarmReset` is accepted only then) / `notificationAudioBitField`: what the pump is sounding — `0x01` alert, `0x02` urgent alert, `0x04` alarm audio playing (an unhandled `baseDetached` turned it 0 → 4 after exactly 10 min). The loop and the CGM status carry their own audio byte (`loopStatus` byte 26). TwiistOff shows it as words ("alarm, alert") on the Monitor page |
 | 92–95 | `cassetteChangeTime_UTC` (96-byte variant only) |
 
 Alarm / alert / notice bit names and titles live in `protocol/ProtocolStatus.kt` and
@@ -67,7 +103,9 @@ position without confirmed field semantics, and a driver should not rely on them
 - **bytes 38–39 cassette age** and **86–89 configuration state** — the configuration-state value is
   used as the delivery gate (§6: `0x0000` vs `0x1FFF` observed) but the per-bit meaning is not
   mapped. Observed progression while configuring: `0 → 0x1F31 → 0x1F7F → 0x1FFF` (fill and prime do
-  not move it; reboots and battery changes keep it). Which settings write sets which bit is ⛔ **TBD**.
+  not move it; reboots and battery changes keep it). Bits 1 and 2 (`0x0006`) are the two blocks of the
+  glucose-target pattern (`setGlucoseTargetPattern`, 0x800D): with every other write accepted and 0x800D
+  refused, the state stops at `0x1FF9` and verify answers `00`. Which write sets each other bit is ⛔ **TBD**.
   Cassette-age units are inferred, not confirmed (it resets to 0 on a new-cassette fill).
 - **byte 44 closed-loop flag** — see the table: semantics unconfirmed.
 

@@ -93,9 +93,11 @@ AES-CCM, HMAC auth, CRC — [Crypto and transport §3](../driver/crypto-and-tran
 established with `POST /pump/arm` (LTSS body required; you must own the pump). Consequences:
 
 - `/pump/command`, `/pump/command-token`, `/pump/time`, `/pump/temp-basal`, `/pump/temp-basal/stop`,
-  `/pump/raw-wire` and `/pump/replacement` require an **armed** session. Without it they return
-  `{"ok": false, "error": "not armed"}` (raw-wire: "not armed - raw wire bytes are sealed with the
-  session keys").
+  `/pump/raw-wire`, `/pump/replacement`, the settings writes (`/settings/set`, `/settings/write`,
+  `/settings/configure`, `/settings/verify`) and the recovery commands (§5.12) require an **armed**
+  session. Without it they return `{"ok": false, "error": "not armed"}` or a "saved in the app; not
+  written (not armed)" note (raw-wire: "not armed - raw wire bytes are sealed with the session keys").
+  The settings reads, export, import and presets work without a pump: they touch only the app's copy.
 - Arming **requires ATT MTU 247**; `arm` requests it and fails with a clear error when the granted
   MTU is not 247. `POST /mtu?value=247` requests MTU 247 explicitly.
 - A link drop invalidates the session; reconnect, then arm again.
@@ -158,13 +160,28 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | Route | Danger | Notes |
 |---|---|---|
 | `GET /` | READ | Route index (also lists retired routes). |
-| `GET /status` | READ | Link state, address, MTU, subscriptions. |
+| `GET /status` | READ | Link state, address, MTU, subscriptions, and the automatic reconnect (`reconnect`). |
 | `GET /devices` | READ | Scan results. |
-| `GET /setup[?blob=]` | READ | Live pairing/setup snapshot: stages + ordering gates + next action + live pump fields + last driver (same state machine as the Connect / Set Up pages); optional blob review. Never returns the blob/LTSS. |
+| `GET /setup[?blob=]` | READ | Live pairing/setup snapshot: stages + ordering gates + next action + live pump fields + last driver (same state machine as the Connect page and cassette set-up wizard); optional blob review. Never returns the blob/LTSS. |
+| `POST /setup/reconnect[?wait=true\|cancel=true]` | MED | Reconnect and re-arm the remembered pump with the stored key: the start-up reconnect, on demand. Link set-up only; nothing that changes delivery or settings. `cancel=true` stops a run or a pending retry. |
+| `POST /setup/auto-reconnect?enabled=`, `POST /setup/forget-pump` | LOW | Turn the start-up reconnect on or off; forget the remembered pump (the key and the bond stay). App only. |
 | `POST /setup/scan`, `/setup/connect?address=`, `/setup/bond?pin=`, `/setup/arm[?ltss=]` | LOW/MED | Stage actions: scan, connect, bond with the label PIN, arm with the LTSS. Return the new snapshot; refuse out of order (409). |
 | `POST /setup/blob?blob=&confirm=` | LOW | Validates and (with `confirm=true`) persists the operator's replacement blob **in the app**; no pump I/O. |
 | `POST /setup/write-blob?confirm=true` | **HIGH** | Writes the stored provisioning blob to `e5332027`; needs an armed session + two-step confirm. |
-| `POST /setup/selfcheck`, `/setup/fill?units=`, `/setup/prime`, `/setup/stop-prime`, `/setup/basal[?rate=]`, `/setup/cannula-fill?units=`, `/setup/stop-cannula-fill` | MED–**HIGH** | Post-pairing stages (passive self-check; fill; prime; stop+complete; verify+start basal; optional cannula fill/stop). Identical semantics to the Setup controls; ordering enforced server-side. `basal`/`cannula-fill` are delivery-affecting. |
+| `POST /setup/selfcheck`, `/setup/fill?units=`, `/setup/prime`, `/setup/stop-prime`, `/setup/prime-complete`, `/setup/configure`, `/setup/verify`, `/setup/basal[?rate=&setPattern=]`, `/setup/cannula-fill?units=`, `/setup/stop-cannula-fill` | MED–**HIGH** | Cassette set-up stages (passive self-test; fill; prime; stop + complete; configure all 20 settings; verify; verify + start basal; optional cannula fill/stop). Identical semantics to the cassette set-up wizard; ordering enforced server-side. `prime`, `basal` and `cannula-fill` are delivery-affecting. |
+| `POST /setup/new-cassette` | LOW | Starts a new-cassette set-up in the app (fill and prime required again); no pump I/O. |
+| `GET /settings`, `GET /settings/export` | READ | The app's stored therapy settings (all 20, value + wire bytes + "unwritten" flag, the verify record, last writes); the export JSON. No pump I/O. |
+| `POST /settings/import`, `POST /settings/preset?name=` | LOW | Replace the app's settings from an export or a preset (`defaults`, `bench-replay`). App only; nothing is written to the pump. |
+| `POST /settings/set`, `POST /settings/write?setting=\|all=true`, `POST /settings/configure` | MED | Store and write changed settings / write stored ones / write all 20 (Configure), then re-verify. Settings include the basal pattern and the closed loop. |
+| `POST /settings/verify` (= `/setup/verify`) | READ | `verifyTherapySettings 0x800F` with the app's record (read-only for the pump). |
+| `GET /pump/conditions` | READ | Active pump conditions and, per kind of command, allowed or the refusal (the delivery gate's table). |
+| `GET /recovery[?kind=]`, `POST /recovery/begin?kind=`, `POST /recovery/choice` | READ / LOW | A recovery wizard's plan from the live state; start a wizard; record "same cassette?" / "line fixed?". App only. |
+| `POST /pump/stop-basal`, `POST /pump/resume-basal` | **HIGH** | `stopBasal 0x8103`; verify + `startBasal 0x8100` from the stored settings. |
+| `POST /pump/silence`, `POST /pump/clear-alert?mask=`, `POST /pump/clear-notice?mask=` | MED | `silenceAlarms 0x0700` (not yet sent on the bench); `clearPumpAlert 0x0400` / `clearPumpNotice 0x0402` with a bit mask. |
+| `POST /pump/battery-change`, `POST /pump/cassette-change` | **HIGH** | `batteryChange 0x8805` (or `0x8804` on older firmware) / `cassetteChange 0x8804`; refused while basal runs. |
+| `POST /pump/cassette-volume?units=` | MED | `adjustStartingCassetteVolume 0x8002`. |
+| `POST /pump/rearm` | MED | Re-arm on the existing link with the stored key, then prove the command path. |
+| `POST /pump/calculator-bolus?units=&bg=&carbs=` | HIGH | Bench: a calculator bolus with an optional BG (mg/dL) and carbs (g), sent once: `0x8400` with a BG, `0x8401` when carbs are given. The pump sets the bolus category (BG only 3, carbs only 2, both 4) and logs `0x0082` / `0x007E`; these also feed the pump's own loop. Gated like a bolus; the amount must not exceed the stored max bolus. UI: Advanced → Pump tools. |
 | `POST /scan/start` | LOW | Starts a BLE scan. |
 | `POST /scan/stop` | LOW | Stops scanning. |
 | `POST /connect?address=` | LOW | Connects; bonding may start. |
@@ -183,13 +200,13 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | `GET /pump/observed?limit=&pushes=` | READ | Observe-first log: per-characteristic / per-opcode counts and intervals, labelled frames (response, NACK, mismatch, unsolicited, undecryptable), status transitions, decoded loopStatus/cgmStatus. No pump I/O. |
 | `POST /pump/observed/clear` | LOW | Clears the observation rings and counters (host state only). |
 | `GET /pump/state` | READ | Session state — **contains `sessionSalt`** (secret material for the session log). |
-| `GET /pump/ready` | READ | Fresh status summary; `canDeliver` (0x0040, no alarm, path ok) vs `isDelivering` (basal > 0). |
+| `GET /pump/ready` | READ | Fresh status summary; `canDeliver` (0x0040, configured, no alarm, path ok) vs `isDelivering` (basal > 0). |
 | `POST /pump/arm` | MED | Establishes the crypto session; LTSS in the body or, empty body, the stored one; MTU 247. |
 | `POST /pump/command` | **HIGH** | Sealed arbitrary opcode/payload, no therapy prefix. Delivery opcodes are reachable. |
 | `POST /pump/command-token` | **HIGH** | Same, with the therapy number prefixed (settings/delivery family). Sent once; never auto-resent. |
 | `POST /pump/alarm-reset` | **HIGH** | `alarmReset` 0x0D00 + therapy number; only while status byte 90 = 1. **Reboots the pump**; the session re-arms automatically. |
 | `POST /pump/stop-cannula-fill` | **HIGH** | Sends `0x8202 stopCannulaFillBolus` (Therapy) to stop a running cannula fill. **Not yet bench-verified**. |
-| `POST /pump/temp-basal?rate=&duration=` | **HIGH** | `temporaryOverrideBasal` **0x8102**: absolute U/h temporary basal for N minutes. **Verified live 2026-11-30** (set/status/cancel). Delivery-affecting. |
+| `POST /pump/temp-basal?rate=&duration=` / `?percent=&duration=` | **HIGH** | `temporaryOverrideBasal` **0x8102**: absolute U/h temporary basal for N minutes, or `temporaryModifyBasal` **0x8101**: 0–200 % of the basal pattern. Both verified live. Delivery-affecting. |
 | `POST /pump/temp-basal/stop` | **HIGH** | `stopTempBasal` **0x8104**: cancels a running temp basal. **Verified live 2026-11-30**. The safety stop for the route above. |
 | `POST /pump/time` | MED | `setTime` 0x800B: changes the pump clock. |
 | `POST /pump/replacement` | **HIGH** | Provisioning credential write (608-610-byte blob). Can de-provision. Two-step confirm. |
@@ -245,11 +262,13 @@ curl -s http://127.0.0.1:8090/status
   "name": "00000000M",
   "mtu": 247,
   "error": null,
-  "subscribed": ["e5331fe0.../0/e5332018.../0", "e5331fe0.../0/e533201c.../0"]
+  "subscribed": ["e5331fe0.../0/e5332018.../0", "e5331fe0.../0/e533201c.../0"],
+  "reconnect": { "enabled": true, "phase": "READY", "...": "see POST /setup/reconnect" }
 }
 ```
 
-`state` ∈ `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `DISCONNECTING`.
+`state` ∈ `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `DISCONNECTING`. `reconnect` is the automatic
+reconnect's state, the same object `GET /setup` and `POST /setup/reconnect` return.
 
 #### `GET /devices`
 
@@ -315,7 +334,10 @@ cached session state** (channel/keys, counters, token, `armed`), then tears the 
 **Call `/disconnect` when you finish; confirm `GET /status.state == "DISCONNECTED"`.**
 
 `reconnect` needs a current address, resets session state, then reconnects with the same fresh-link
-handling as `/connect` and answers the status body plus `ok`.
+handling as `/connect` and answers the status body plus `ok`. It only reconnects the link; to reconnect
+**and re-arm** the remembered pump, use `POST /setup/reconnect`.
+
+`disconnect` also stops a running automatic reconnect and any pending retry.
 
 ```json
 {"ok": true}
@@ -349,7 +371,7 @@ On failure the request still answers `200` with the reason:
 
 #### `GET /setup[?blob=HEX]`
 
-**Live pairing/setup snapshot** — the machine-readable twin of the Connect / Set Up pages. One pure state machine
+**Live pairing/setup snapshot** — the machine-readable twin of the Connect page and the cassette set-up wizard. One pure state machine
 (`pump/PairingFlow.kt`, unit-tested by `PairingFlowTest`) produces the stage order, states, next
 action and per-action ordering gates for **both** the UI and this bridge, so they can never disagree.
 Read-only; works disconnected; safe to poll in an automation loop.
@@ -358,16 +380,21 @@ The stages, in order (see
 [Pairing and setup §3](pairing-and-setup.md#3-the-two-phases-of-a-first-pairing)):
 
 ```
-PUMP_PAIRING_MODE -> CONNECT -> BOND -> REGISTRATION (external: official app/cloud)
-  -> ARM -> SELF_CHECK -> DECLARE_FILL -> PRIME -> STOP_PRIME -> START_BASAL
+PUMP_PAIRING_MODE -> CONNECT -> BOND -> REGISTRATION (external: the vendor's app and service)
+  -> ARM -> SELF_CHECK -> DECLARE_FILL -> PRIME -> STOP_PRIME -> CONFIGURE -> START_BASAL
   -> CANNULA_FILL (optional) -> READY
 ```
 
 Per stage: `state` = `DONE` / `NEXT` (the operator's next action) / `BLOCKED` (a required input or
 external step is missing; reason in `detail`/`blockedReason`) / `TODO`. `optional` steps never block
 completion; `external` steps (only REGISTRATION) cannot be executed here and never block the BLE
-stages — the reason points at the official app/cloud. Nothing secret is returned: only
+stages — the reason points at the vendor's registration. Nothing secret is returned: only
 `ltssStored/ltssValid/blobStored` and blob metadata.
+
+The cassette stages read the pump's own state, so the snapshot shows where the pump actually is after
+an app restart or a re-arm: a primed cassette (`pumpState` bit `0x0010`) counts as filled and primed,
+and `configurationState 0x1FFF` with no `00` verify counts as configured. A new-cassette set-up
+(`POST /setup/new-cassette`) switches that off, so fill and prime are required again.
 
 `actions` is the **ordering authority**: each drivable action with `allowed`, `alreadyDone`, its
 `stage`, and the reason. A caller can check `actions.SCAN.allowed` etc. instead of guessing.
@@ -383,8 +410,8 @@ curl -s "http://127.0.0.1:8090/setup?blob=$(cat blob.hex)"     # review a candid
   "bondState": null, "bonded": false, "bonding": false, "mtu": null,
   "armed": false, "pumpStatusSeen": false,
   "ltssStored": true, "ltssValid": true, "blobStored": false,
-  "stage": "PUMP_PAIRING_MODE", "stageIndex": 0, "stageCount": 12,
-  "progress": "0/10",
+  "stage": "PUMP_PAIRING_MODE", "stageIndex": 0, "stageCount": 13,
+  "progress": "0/11",
   "complete": false,
   "blockedReason": null,
   "nextAction": "Put the pump into pairing mode (physical reset): remove the cassette, then remove/reinsert the battery …",
@@ -392,20 +419,21 @@ curl -s "http://127.0.0.1:8090/setup?blob=$(cat blob.hex)"     # review a candid
     {"id": "PUMP_PAIRING_MODE", "title": "Physically reset the pump into pairing mode", "state": "NEXT", "detail": "…", "optional": false, "external": false},
     {"id": "CONNECT", "title": "Scan for the pump and connect", "state": "TODO", "detail": "…", "optional": false, "external": false},
     {"id": "BOND", "title": "Bond with the label PIN", "state": "TODO", "detail": "…", "optional": false, "external": false},
-    {"id": "REGISTRATION", "title": "Registration / replacement blob (external: official app + cloud)", "state": "BLOCKED", "detail": "External step — cannot be done by TwiistOff …", "optional": false, "external": true},
+    {"id": "REGISTRATION", "title": "Registration / replacement blob (…)", "state": "BLOCKED", "detail": "External step — cannot be done by TwiistOff …", "optional": false, "external": true},
     {"id": "ARM", "title": "Arm the channel with the pump's LTSS", "state": "TODO", "detail": "…", "optional": false, "external": false},
-    {"id": "SELF_CHECK", "title": "Pump self-check after pairing", "state": "TODO", "detail": "…", "optional": false, "external": false},
-    {"id": "DECLARE_FILL", "title": "Cassette Fill Volume", "state": "TODO", "detail": "…", "optional": false, "external": false},
-    {"id": "PRIME", "title": "Start Prime", "state": "TODO", "detail": "…", "optional": false, "external": false},
-    {"id": "STOP_PRIME", "title": "Stop Prime", "state": "TODO", "detail": "…", "optional": false, "external": false},
-    {"id": "START_BASAL", "title": "Start Basal", "state": "TODO", "detail": "…", "optional": false, "external": false},
+    {"id": "SELF_CHECK", "title": "Attach the cassette (pump self-test)", "state": "TODO", "detail": "…", "optional": false, "external": false},
+    {"id": "DECLARE_FILL", "title": "Fill: declare the cassette volume", "state": "TODO", "detail": "…", "optional": false, "external": false},
+    {"id": "PRIME", "title": "Prime", "state": "TODO", "detail": "…", "optional": false, "external": false},
+    {"id": "STOP_PRIME", "title": "Drops - stop, then prime complete", "state": "TODO", "detail": "…", "optional": false, "external": false},
+    {"id": "CONFIGURE", "title": "Configure pump", "state": "TODO", "detail": "…", "optional": false, "external": false},
+    {"id": "START_BASAL", "title": "Verify and start basal", "state": "TODO", "detail": "…", "optional": false, "external": false},
     {"id": "CANNULA_FILL", "title": "Fill Cannula (optional)", "state": "TODO", "detail": "…", "optional": true, "external": false},
     {"id": "READY", "title": "Ready", "state": "TODO", "detail": "…", "optional": false, "external": false}
   ],
   "actions": {
     "SCAN": {"stage": "CONNECT", "allowed": true, "alreadyDone": false, "reason": "…"},
     "ARM": {"stage": "ARM", "allowed": false, "alreadyDone": false, "reason": "blocked by earlier stage CONNECT: …"},
-    "REGISTRATION": {"stage": "REGISTRATION", "allowed": false, "alreadyDone": false, "reason": "external step: requires the official app/cloud …"},
+    "REGISTRATION": {"stage": "REGISTRATION", "allowed": false, "alreadyDone": false, "reason": "external step: …"},
     "SELF_CHECK": {"stage": "SELF_CHECK", "allowed": false, "alreadyDone": false, "reason": "not armed - self-check is observed from the sealed status stream"},
     "WRITE_BLOB": {"stage": "ARM", "allowed": false, "alreadyDone": false, "reason": "no valid blob stored - POST /setup/blob?confirm=true first"}
   },
@@ -418,10 +446,12 @@ curl -s "http://127.0.0.1:8090/setup?blob=$(cat blob.hex)"     # review a candid
   "bond": {"pendingPasskeyRequest": false, "inAppPasskey": true, "hasStoredPin": true},
   "devices": [{"address": "AA:BB:CC:DD:EE:FF", "name": "SERIALXXXXX", "rssi": -55, "isPumpCandidate": true}],
   "driver": {"lastAction": "scan", "lastSource": "rest", "lastResult": "scan started; …", "lastAtMs": 1796089702382},
+  "autoReconnectEnabled": true,
+  "reconnect": {"enabled": true, "offReason": null, "rememberedPump": null, "phase": "NO_PREVIOUS_SESSION", "…": "see POST /setup/reconnect"},
   "import": {
     "blob": "POST /setup/blob?blob=<608-610-byte hex>&confirm=true",
     "ltss": "POST /setup/arm  (body or ?ltss= = LTSS hex, 16 or 32 bytes)",
-    "note": "The blob and the LTSS come from registering the pump with the official app, outside TwiistOff. Fill them via these endpoints or the Setup screen fields; never commit them to the repo. No route returns either value."
+    "note": "The blob and the LTSS come from registering the pump, outside TwiistOff. … No route returns either value."
   },
   "provisioning": {
     "readiness": "NO_BLOB",
@@ -434,7 +464,7 @@ curl -s "http://127.0.0.1:8090/setup?blob=$(cat blob.hex)"     # review a candid
 }
 ```
 
-- `wizardStep` / `wizardStepCount`: the Setup wizard screen number the snapshot corresponds to (1..10), so a script can mirror exactly what the phone shows. `registration.detectedState` / `registration.acknowledged`: the registration-pause state (from the read-only stored-blob probe). `therapyVerifyMismatch`: true after a `00` verify (Settings detour active). `pump.primeVolumeUe2`: live prime volume (pumpStatus bytes 80-81).
+- `wizardStep` / `wizardStepCount`: the wizard step number the snapshot corresponds to (1..11), so a script can mirror exactly what the phone shows. `registration.detectedState` / `registration.acknowledged`: the registration-pause state (from the read-only stored-blob probe). `therapyVerifyMismatch`: true after a `00` verify (configure or import before starting basal). `pump.primeVolumeUe2`: live prime volume (pumpStatus bytes 80-81).
 - `stage` / `stageIndex` / `stageCount` / `progress`: where you are, and how many required stages are
   done (external/optional stages excluded from the count).
 - `driver.lastAction/lastSource`: which stage last ran and whether the **Setup UI** (`ui`) or the
@@ -444,7 +474,7 @@ curl -s "http://127.0.0.1:8090/setup?blob=$(cat blob.hex)"     # review a candid
   the stored blob). `readiness` is one of `NO_BLOB`, `INVALID_BLOB`, `NEEDS_BOND`, `NEEDS_ARM`,
   `READY_ARMED`, `READY_PAIRING_MODE_EXPECTED`.
 
-The full procedure (physical pump steps, official-app boundary, copy-paste REST script) is
+The full procedure (physical pump steps, registration boundary, copy-paste REST script) is
 [Pairing and setup](pairing-and-setup.md).
 
 #### `POST /setup/blob?blob=HEX[&confirm=true]`
@@ -494,10 +524,102 @@ Errors:
   The stored value is **secret-class material**: never commit it, never put it in a public issue, and
   no route returns it.
 
-#### `POST /setup/<stage>` — stage actions (identical semantics to the Setup screen)
+#### `POST /setup/reconnect[?wait=true|cancel=true]` — reconnect and re-arm the remembered pump
 
-Every drivable stage has a bridge action that calls **the same `SetupRunner` method** as the Setup
-screen control (the UI passes source `ui`, the bridge `rest`), with the same ordering gates from
+The same run the app makes by itself at start-up when it has a previous session (a remembered pump and
+a stored key), started on demand; the **Reconnect** button on Connect (Previous session) and the
+reconnect banner call it too. A run goes through `SetupRunner`, the path the Connect page and the
+`/setup/*` stage routes take, recorded under the driver `auto`:
+
+1. **Connect** to the remembered pump (skipped when already connected): the bonded device with the
+   remembered address, else the bonded device with the remembered name, else the remembered address;
+   a short scan only if that connect fails, taking only a candidate that advertises the remembered
+   name. The connect reports success once the GATT services are discovered.
+2. **Registration**: records "already registered" for the link (local, no pump I/O).
+3. **Arm** with the stored key (skipped when armed); the arm requests MTU 247 once.
+4. **First status**: waits up to 10 s for a decoded `pumpStatus`.
+5. **Readiness**: the `GET /pump/ready` verdict, e.g. `CAN DELIVER; delivering basal 2.00 U/h`.
+
+It sends nothing that changes delivery or settings: a running basal, a temp basal or an alarm is
+observed, never touched. A failed attempt is followed by a wait of 20 s, 60 s, then 180 s; after 4
+attempts the run stops with phase `FAILED` and the reason. If the first status shows the pump
+unconfigured or unprimed, `needsSetUp` is `true` and the app hands over to the cassette set-up wizard.
+
+**Invalid state.** A run that finds the pump no longer matching the stored session stops at once with
+phase `STOPPED_INVALID`, turns the start-up reconnect off and keeps the reason in `reconnect.offReason`:
+Android holds no bond with the pump or the pump asks to pair again (pairing mode, reset, paired
+elsewhere), a GATT *insufficient authentication / encryption* refusal, no valid key, or an arm that gets
+no status sealed with the stored key on two attempts in a row. It also declines a pending pairing request
+and drops the link, so a fresh pairing can go ahead. Out of range, a connect timeout or a link drop are
+retried with the back-off and never change the setting.
+
+- A run already in progress is left alone (`"result":"a reconnect is already running (…)"`); a pending
+  retry is cut short and a fresh run starts.
+- `wait=true` answers when the attempt ends (ready, failed, or the first retry wait), at most 75 s.
+- `cancel=true` stops a run or a pending retry (phase `CANCELLED`).
+- With no remembered pump or no stored key: `409`, phase `NO_PREVIOUS_SESSION`.
+- The start-up setting does not apply here: an on-demand run works with it off.
+- A manual scan, connect or bond (`/setup/scan`, `/setup/connect`, `/setup/bond`, `/scan/start`,
+  `/connect`, `/connect-pump`, `/bond/start`) stops a run in progress (phase `CANCELLED`); the setting
+  is unchanged.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/setup/reconnect?wait=true"
+```
+
+```json
+{
+  "ok": true,
+  "action": "reconnect",
+  "result": "reconnect started (rest)",
+  "reconnect": {
+    "enabled": true,
+    "rememberedPump": { "address": "AA:BB:CC:DD:EE:FF", "name": "00000000M" },
+    "phase": "READY",
+    "phaseLabel": "Reconnected and armed",
+    "running": false,
+    "trigger": "rest",
+    "attempt": 1,
+    "maxAttempts": 4,
+    "stage": null,
+    "stages": [
+      { "id": "CONNECT", "title": "Connect to the remembered pump", "state": "DONE" },
+      { "id": "REGISTRATION", "title": "Registration: already registered", "state": "DONE" },
+      { "id": "ARM", "title": "Arm with the stored key (MTU 247)", "state": "DONE" },
+      { "id": "STATUS", "title": "First pump status", "state": "DONE" },
+      { "id": "READY", "title": "Readiness", "state": "DONE" }
+    ],
+    "detail": "Reconnected and armed: CAN DELIVER; delivering basal 2.00 U/h",
+    "lastError": null,
+    "nextAttemptInMs": null,
+    "verdict": "CAN DELIVER; delivering basal 2.00 U/h",
+    "needsSetUp": false
+  },
+  "snapshot": { "...": "GET /setup" }
+}
+```
+
+`phase` ∈ `IDLE`, `OFF` (start-up setting off), `NO_PREVIOUS_SESSION`, `CONNECTING`, `REGISTRATION`,
+`ARMING`, `AWAITING_STATUS`, `BACKING_OFF` (waiting `nextAttemptInMs` before the next try), `READY`,
+`FAILED`, `STOPPED_INVALID` (turned itself off; see above), `CANCELLED`. Stage `state` ∈ `DONE`, `NOW`,
+`PENDING`. `offReason` is why the start-up reconnect turned itself off (`null` otherwise). The key is
+never returned.
+
+#### `POST /setup/auto-reconnect?enabled=true|false`, `POST /setup/forget-pump`
+
+`auto-reconnect` turns the start-up reconnect on or off (on by default; the **Reconnect at start-up**
+switch on Connect and on the Menu). Turning it off also stops a running reconnect; either value clears
+`offReason`. Use `enabled=false` before a test that needs the link to stay down after an app restart.
+`GET /setup` shows the setting as `autoReconnectEnabled` (and `reconnect.enabled`). `forget-pump` forgets the remembered
+pump (the **Forget this pump** button): the app stops reconnecting to it by itself. The stored key and
+Android's bond stay; arming once (on Connect or `POST /setup/arm`) remembers the pump again. Both are
+app-only and answer `{"ok":true, …, "reconnect":{…}}`.
+
+#### `POST /setup/<stage>` — stage actions (identical semantics to the cassette set-up wizard)
+
+Every drivable stage has a bridge action that calls **the same `SetupRunner` method** as the Connect
+page or cassette set-up wizard control (the UI passes source `ui`, the bridge `rest`), with the same
+ordering gates from
 `PairingFlow`. Each action responds with the **new `GET /setup` snapshot**, so a script can chain
 steps and inspect state after every one:
 
@@ -527,23 +649,37 @@ path, one tap — like the delivery STOP buttons).
 | blob | `POST /setup/blob?blob=HEX[&confirm=true]` | validate (preview) / persist the replacement blob **locally** (`?clear=true` clears) | always (no pump I/O) |
 | write-blob | `POST /setup/write-blob?confirm=true` | writes the stored blob to `e5332027` in 243-byte chunks (two-step confirm) | armed + valid blob |
 | selfcheck | `POST /setup/selfcheck` | observes `pumpStatus` byte 15 until 100 % (≤15 s); **sends no command** | armed |
-| fill | `POST /setup/fill?units=300` (or `?volumeUe2=30000`) | `resetPrime 0x8903` then `setStartingCassetteVolume 0x8003` | self-check 100 % |
-| prime | `POST /setup/prime` | `startCassettePrime 0x8900` | fill declared |
-| stop-prime | `POST /setup/stop-prime` | `stopPrime 0x8901` (the pump stops priming) | prime started |
-| prime-complete | `POST /setup/prime-complete` | `primeComplete 0x8902` — send only after the operator confirms drops formed | prime stopped |
-| basal | `POST /setup/basal[?rate=2.0]` | `verifyTherapySettings 0x800F` must answer `01`, then `startBasal 0x8100`; optional `rate` is validated against the app's stored basal pattern (mismatch → refused; edit Settings first) | stop prime done |
-| cannula-fill | `POST /setup/cannula-fill?units=0.7` (or `volumeUe2=70`) | `startCannulaFill 0x820A` (token + u16 volume + reason 0) | basal started |
+| fill | `POST /setup/fill?units=300` (or `?volumeUe2=30000`; default 300 U) | `resetPrime 0x8903` then `setStartingCassetteVolume 0x8003`; the pump will show 10 U less | cassette attached and self-tested |
+| prime | `POST /setup/prime` | `startCassettePrime 0x8900`; after a stop that did not complete the prime, the same route **primes more** | fill declared |
+| stop-prime | `POST /setup/stop-prime` | `stopPrime 0x8901` (the pump stops priming) | the pump is priming (whoever started it) |
+| prime-complete | `POST /setup/prime-complete` | `primeComplete 0x8902` — send only after the operator confirms drops formed | prime stopped **at priming state 3** (minimum volume met); refused at state 1 ("prime more") |
+| configure | `POST /setup/configure` (= `POST /settings/configure`) | writes the app's stored settings, all 20, then verifies; response as in §5.11 | armed, status seen, not in cassette-change mode, not priming |
+| verify | `POST /setup/verify` (= `POST /settings/verify`) | `verifyTherapySettings 0x800F` with the app's 42-byte record (read-only) | armed |
+| basal | `POST /setup/basal[?rate=2.0[&setPattern=true]]` | `verifyTherapySettings 0x800F` must answer `01`, then `startBasal 0x8100`. A `rate` that differs from the stored basal pattern is refused unless `setPattern=true`: then the pattern is first set to that rate all day and written (`0x8019`), and only then verified and started | prime complete, pump configured, verify not `00` |
+| cannula-fill | `POST /setup/cannula-fill?units=0.7` (or `volumeUe2=70`) | `startCannulaFill 0x820A` (token + u16 volume + reason 0); max **0.70 U** (more is refused `0x13EE`) | basal started |
 | stop-cannula-fill | `POST /setup/stop-cannula-fill` | `stopCannulaFillBolus 0x8202` | armed (safety stop) |
+| new-cassette | `POST /setup/new-cassette` | app only: starts a new-cassette set-up, so fill and prime are required even if the pump still reports an old prime | always |
+
+Besides the ordering gate, `fill`, `prime`, `configure`, `basal` and `cannula-fill` are refused with the
+first blocking pump condition (`GET /pump/conditions`), for example `"start basal refused: The pump's
+closed loop is ON: … Turn the loop off …"`.
 
 Notes:
 
 - `units` is a decimal U value (`units=300`, `units=0.7`); `volumeUe2` is hundredths of a unit.
-- `selfcheck` is passive: the pump-driven startup self-test shows as `pumpStatus` byte 15 ramping
-  10→100 % in ~11.5 s with `pumpState` `0x0009` during and `0x0029` at completion (no separate
-  notification exists). The UI, and the Dev set-change wizard, are gated on
-  `startupTestComplete_percent == 100`.
-- `fill`/`prime`/`stop-prime`/`prime-complete` were walked end to end from TwiistOff on the bench on
-  2026-12-02. `basal` is the delivery-affecting stage.
+- `selfcheck` is passive: the pump-driven self-test starts when the cassette is attached and shows as
+  `pumpStatus` byte 15 ramping 10→100 % in ~11.5 s with `pumpState` `0x0009` during and `0x0029` at
+  completion (no separate notification exists).
+- `fill`/`prime`/`stop-prime`/`prime-complete` and the 20 configure writes were walked end to end from
+  TwiistOff on the bench on 2026-12-02. `prime`, `basal` and `cannula-fill` are delivery-affecting.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/setup/basal?rate=1.5"
+# -> 200 {"ok":false,"action":"basal","error":"rate 1.50 U/h is not this app's basal pattern (2.00 U/h all day);
+#         confirm setting the pattern to 1.50 U/h all day (setPattern=true), or edit the basal pattern in Settings", …}
+curl -s -X POST "http://127.0.0.1:8090/setup/basal?rate=1.5&setPattern=true"
+# -> 200 {"ok":true,"action":"basal","result":"verify=01; startBasal accepted (0x8100); confirm the basal rate in the next status", …}
+```
 - Registration is **not** a POST action: it happens in the vendor's app and service and is surfaced as
   an external BLOCKED stage in the snapshot (see [Pairing and setup §7](pairing-and-setup.md#7-registration-external)).
 
@@ -814,13 +950,18 @@ included — the cheapest way to prove a command was not sent with an empty payl
 Waits up to 6 s for a fresh `pumpStatus`, then reports readiness, separating **can deliver** from
 **is delivering** (after a same-cassette reboot the pump reports `0x007B` with basal **stopped**):
 
-- `pumpReady` — `pumpState` bit `0x0040` therapy-ready set, no alarm, not in cassette-change mode.
+- `pumpReady` — `pumpState` bit `0x0040` therapy-ready set, `configurationState` `0x1FFF` (when
+  reported), no alarm, not in cassette-change mode.
 - `canDeliver` — `pumpReady`, armed, and `commandPath` not held after a reboot.
 - `isDelivering` — basal rate (bytes 42–43) > 0.
-- `blockers` — why `canDeliver` is false; `notes` — active alerts/notices (informational: a ready,
-  stopped pump raises `pumpIdle`).
-- `ready` — the one-line verdict: `"NOT READY: …"`, `"CAN DELIVER; NOT delivering (…)"` or
-  `"CAN DELIVER; delivering basal 2.00 U/h"`.
+- `blockers` — why `canDeliver` is false (e.g. `"pump not configured (configurationState 0x0000) -
+  Configure pump writes this app's settings"`); `notes` — active alerts/notices (informational: a
+  ready, stopped pump raises `pumpIdle`).
+- `ready` — the one-line verdict: `"NOT READY: …"`, `"CAN DELIVER; NOT delivering (…)"`,
+  `"CAN DELIVER; delivering basal 2.00 U/h"` (with `" (temp basal, N min left)"` during a temp basal)
+  or `"CAN DELIVER; zero temp basal running, N min left (no insulin until it ends or is stopped)"`.
+
+For the per-command view (what each condition blocks, and why) use `GET /pump/conditions` (§5.12).
 - `messages` — every active alarm, then alert, then notice, as shown to the user: `type`
   (`alarm`/`alert`/`notice`), `bit`, `id` (display id: `106-9411`, `409-0006`, `509-0004`), `key`
   (`pump_alert_pumpIdle`), `title` and `message` (null where it has no fixed text). The same array is in
@@ -965,8 +1106,8 @@ curl -s -X POST "http://127.0.0.1:8090/pump/stop-cannula-fill"
   "opcode": "0x8202", "opcodeName": "stopCannulaFillBolus", "responseOpcode": "0x8282",
   "seq": 12370, "packet": 5, "token": "0x6a7c",
   "payloadSent": "7C6A", "authOk": true, "crcOk": true, "payload": "…",
-  "verifiedLive": false,
-  "note": "not yet exercised on the bench. If the fill continues, remove the pump battery - that always stops delivery."
+  "verifiedLive": true,
+  "note": "the pump log record 0x0060 carries the delivered and requested volume. If the fill continues, remove the pump battery - that always stops delivery."
 }
 ```
 
@@ -1024,12 +1165,34 @@ curl -s -X POST "http://127.0.0.1:8090/pump/temp-basal?rate=0.5&duration=30"
 - `409` when the session is not armed, when the pump's closed loop is enabled (safety refusal), when
   the pump refuses (`NACK`), or when a temp basal is already running. The error text carries the
   pump's NACK name and guidance (e.g. a battery-reset pump answers `0x13ED` until its settings are
-  re-announced — see `docs/protocol.md` §6).
+  written — configure, see [Setup and recovery §6](../driver/setup-and-recovery.md)).
 - `observedInNextStatus:false` means "pump answered, effect not yet seen" — re-check
   `GET /pump/state` after a few seconds instead of resending (a resend while it is running is refused).
 - **DANGER (HIGH):** starts delivery. Know the stop path first: `POST /pump/temp-basal/stop`, and
   removing the pump battery always stops delivery.
 - Pinned by `protocol/TempBasalPayload.kt` + `TempBasalPayloadTest`.
+
+**Percent form** — `POST /pump/temp-basal?percent=P&duration=MINUTES` sends `temporaryModifyBasal`
+(**0x8101**): `therapyNumber(2) || adjustmentPercent(2 LE) || duration_minutes(2 LE)`, a percentage of
+the programmed basal pattern. `percent` is a whole number **0–200** (the pump refuses 201 % and above
+with `0x13EE`); 0 % is a zero temp basal. Same app control: Adjust → **% of pattern (0x8101)**.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/pump/temp-basal?percent=50&duration=30"
+```
+
+```json
+{
+  "ok": true, "opcode": "0x8101", "responseOpcode": "0x8181",
+  "payloadSent": "A1B232001E00", "percent": 50, "durationMinutes": 30,
+  "observed": {"active": true, "absoluteOverride": false, "basalRateUe2": 100, "basalRateUPerHour": 1.0,
+               "durationRequestedMin": 30, "durationRemainingMin": 30, "modifierPercent": 50,
+               "netBasalRatePercent": -50, "netBasalRateUe2PerHour": -100}
+}
+```
+
+- `400` for a percent that is not a whole number 0–200, or a missing / out-of-range duration; nothing is
+  sent. `409` when not armed, when the closed loop is enabled, or when the pump refuses.
 
 #### `POST /pump/temp-basal/stop`
 
@@ -1347,7 +1510,306 @@ default 200. `count` is the total number of cached samples.
 }
 ```
 
-### 5.11 Retired
+### 5.11 Therapy settings
+
+The pump cannot read its settings back, so the app keeps the only copy: all 20 settings it writes
+([Setup and recovery §6.0](../driver/setup-and-recovery.md#60-configure-the-20-settings-writes)). These
+routes read, edit, move and write that copy. Each calls the same `SetupRunner` / `SettingsStore`
+method as the Therapy settings page, the pattern editor and the cassette set-up wizard.
+
+A setting changed in the app but not yet accepted by the pump (an import, a preset, an edit whose write
+failed) is marked `"unwritten": true` until it is written.
+
+#### `GET /settings`
+
+Every stored setting in words and on the wire, the verify record built from them, and the last batch
+of writes. No pump I/O.
+
+```bash
+curl -s "http://127.0.0.1:8090/settings"
+```
+
+```json
+{
+  "settings": [
+    {"name": "IDLE_ALERT", "opcode": "0x8000", "title": "Pump-idle alert", "value": "15 min",
+     "wire": "0F00", "length": 2, "inVerifyRecord": false, "editable": true, "unwritten": false},
+    {"name": "DELIVERY_LIMITS", "opcode": "0x800A", "title": "Delivery limits",
+     "value": "max basal 5.00 U/h, max bolus 5.00 U", "wire": "F401F401", "length": 4,
+     "inVerifyRecord": true, "editable": true, "unwritten": true},
+    "…"
+  ],
+  "problems": [],
+  "verifyRecord": "<84 hex: the 42-byte verifyTherapySettings record>",
+  "lastVerifyMatch": true,
+  "configurationState": "0x1FFF",
+  "lastWrites": [{"setting": "DELIVERY_LIMITS", "accepted": true, "outcome": "accepted", "valueSent": "F401F401"}],
+  "export": {"format": "twiistoff-pump-settings", "version": 1, "idleAlertMinutes": 15, "…": "…"}
+}
+```
+
+`name` is the setting's id for `/settings/write?setting=`; `wire` is the value after the therapy
+number; `length` its size in bytes; `problems` lists values outside the bounds the app applies (empty
+when the record may be written). `lastVerifyMatch` is the last verify answer this session (`null` =
+none yet).
+
+#### `GET /settings/export`
+
+The settings export: one JSON object, the same file as Therapy settings → **Export to file**. It holds
+the settings only (no key, no pump identifiers); patterns are arrays of 48 wire values.
+
+```bash
+curl -s "http://127.0.0.1:8090/settings/export" > twiistoff-settings.json
+```
+
+```json
+{
+  "format": "twiistoff-pump-settings",
+  "version": 1,
+  "idleAlertMinutes": 15,
+  "lowInsulinUe2": 2000,
+  "walkawayMinutes": 0,
+  "oneButtonBolus": true,
+  "…": "…",
+  "closedLoop": false,
+  "basal": [200, 200, "… 48 values …"],
+  "maxBasalUe2": 500,
+  "maxBolusUe2": 500,
+  "insulinModel": 1
+}
+```
+
+#### `POST /settings/import` (body = an export)
+
+Replaces the app's settings with an export (missing keys keep the current value; unknown keys are
+ignored). **App only**: every setting becomes "unwritten"; nothing is sent to the pump. Verify or
+write afterwards.
+
+```bash
+curl -s -X POST --data @twiistoff-settings.json "http://127.0.0.1:8090/settings/import"
+# -> 200 { …GET /settings…, "ok": true,
+#          "note": "imported into the app only; POST /settings/verify, or write with /settings/write?all=true or /settings/configure" }
+```
+
+- `400` when the body is not an export (`"format"` must be `"twiistoff-pump-settings"`), is newer
+  than the app understands, or holds a value outside the bounds (`"the export has invalid values: …"`).
+
+#### `POST /settings/preset?name=defaults|bench-replay`
+
+Loads the bench defaults or the bench replay values into the app (Therapy settings → **Load bench
+defaults** / **Load bench replay values**). App only; the changed settings are listed and marked
+unwritten.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/settings/preset?name=bench-replay"
+# -> 200 { …GET /settings…, "ok": true, "changed": ["LOW_INSULIN", "ONE_BUTTON_BOLUS", "…"],
+#          "note": "loaded in the app only; nothing was written to the pump" }
+```
+
+#### `POST /settings/set` (body = JSON fields)
+
+Changes one or more settings, stores them, writes the settings whose wire value changed (delivery
+limits first) and re-verifies. The body uses the export's field names; the export header is optional.
+
+```bash
+curl -s -X POST --data '{"maxBolusUe2": 400}' "http://127.0.0.1:8090/settings/set"
+```
+
+```json
+{"action": "settings-set", "ok": true,
+ "result": "1/1 writes accepted; configurationState 0x1FFF; verify 01",
+ "writes": [{"setting": "DELIVERY_LIMITS", "opcode": "0x800A", "accepted": true, "outcome": "accepted", "valueSent": "F4019001"}],
+ "verifyMatch": true, "configurationState": "0x1FFF"}
+```
+
+- `400` for an invalid body or a value outside the bounds; nothing is stored.
+- `409 {"action":"settings-set","ok":false,"error":"saved in the app; not written (not armed). …"}` when
+  the value was stored but could not be written (not armed, or a pump condition blocks settings
+  writes). Write it later with `/settings/write`.
+
+#### `POST /settings/write?setting=NAME` | `?all=true`
+
+Writes stored values without changing them: one setting by `name` or opcode (`setting=LOOP_CONFIG`,
+`setting=0x8700`), or every unwritten one (`all=true`); then re-verifies. Same response as
+`/settings/set` (`action: "settings-write"`); `200 {…, "ok": true, "note": "nothing to write"}` when
+nothing is unwritten.
+
+#### `POST /settings/configure` (= `POST /setup/configure`)
+
+**Configure pump**: writes every stored setting, all 20, in the configure order, each once, 400 ms
+apart; waits up to 12 s for `configurationState 0x1FFF`; then verifies. A refused write is recorded and
+the run goes on; a write with no answer (outcome unknown) or that could not be sent ends the run. A
+write the pump's firmware is too old for is skipped and reported.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/settings/configure"
+```
+
+```json
+{"action": "configure", "ok": true,
+ "result": "20/20 writes accepted; configurationState 0x1FFF; verify 01",
+ "writes": [
+   {"setting": "IDLE_ALERT", "opcode": "0x8000", "accepted": true, "outcome": "accepted", "valueSent": "0F00"},
+   "… 19 more, in order …"
+ ],
+ "verifyMatch": true, "configurationState": "0x1FFF"}
+```
+
+- `ok` is true only when every write was accepted and verify did not answer `00`.
+- A write's `outcome` is `accepted`, `refused: <NACK>`, `outcome unknown (no answer)`, `not sent: …`
+  or `skipped: the pump's firmware (RIS 13.50) predates 0x8017`.
+- `409 {"action":"configure","ok":false,"error":"blocked at CONFIGURE: …"}` when it cannot start: not
+  armed, no status yet, cassette-change mode, priming, a blocking pump condition, or invalid stored
+  values. Nothing is sent then.
+- **DANGER (MED):** rewrites every therapy setting, including the basal pattern and the closed loop.
+
+#### `POST /settings/verify` (= `POST /setup/verify`)
+
+`verifyTherapySettings 0x800F` with the app's 42-byte record. Read-only for the pump.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/settings/verify"
+# -> 200 {"ok":true,"action":"verify","result":"verify=01: the pump holds this app's settings","snapshot":{…}}
+#    or   "result":"verify=00: the pump's settings differ from this app's"
+```
+
+### 5.12 Conditions and recovery
+
+These routes expose the condition table and the recovery wizards
+([Setup and recovery §6.3–6.4](../driver/setup-and-recovery.md#63-recovery-wizards)). The wizards'
+buttons in the app call the same `SetupRunner` methods as the command routes below, so a recovery can
+be walked from the phone, from a script, or half and half.
+
+#### `GET /pump/conditions`
+
+The active pump conditions, highest priority first, and for every kind of command either `"allowed"`
+or the refusal the app would give.
+
+```bash
+curl -s "http://127.0.0.1:8090/pump/conditions"
+```
+
+```json
+{
+  "conditions": [
+    {"condition": "UNCONFIGURED", "severity": "BLOCKING",
+     "text": "Pump not configured (configurationState 0x0000)",
+     "action": "Configure pump: write this app's settings (Cassette set-up, or Settings).",
+     "recovery": "CONFIGURE"},
+    {"condition": "ALERT", "severity": "WARNING", "text": "Pump alert: …", "action": "Read it, then clear it.", "recovery": null}
+  ],
+  "commands": {
+    "STOP": "allowed", "READ": "allowed", "ALARM_RESET": "allowed", "SILENCE_ALARM": "allowed",
+    "CLEAR_ALERT": "allowed", "SETTINGS_WRITE": "allowed", "CHANGE_MODE": "allowed",
+    "FILL": "allowed", "PRIME": "allowed", "PRIME_COMPLETE": "allowed",
+    "START_BASAL": "start basal refused: Pump not configured (configurationState 0x0000). Configure pump: …",
+    "TEMP_BASAL": "temp basal refused: …", "BOLUS": "bolus refused: …", "CANNULA_FILL": "cannula fill refused: …"
+  },
+  "suggestedWizard": "CONFIGURE"
+}
+```
+
+`severity` is `BLOCKING`, `WARNING` or `INFO`; `recovery` names the wizard that resolves the condition;
+`suggestedWizard` is the wizard `GET /recovery` opens without `kind`.
+
+#### `GET /recovery[?kind=KIND]`
+
+One wizard's plan, computed from the live pump state and the recorded choices. `KIND` is `CONFIGURE`,
+`ALARM`, `BATTERY_CHANGE`, `REARM`, `NEW_PHONE` or `CHANGE_MODE`; without `kind` the conditions'
+suggestion is used (and when there is none, only the list of wizards is returned with a note). Each
+step has a `state` (`DONE`, `NOW`, `WAIT`, `LATER`, `SKIPPED`), its instruction, and the buttons the
+app shows for it; `current` is the first step that is `NOW` or `WAIT`.
+
+```bash
+curl -s "http://127.0.0.1:8090/recovery?kind=ALARM"
+```
+
+```json
+{
+  "wizards": ["CONFIGURE", "ALARM", "BATTERY_CHANGE", "REARM", "NEW_PHONE", "CHANGE_MODE"],
+  "kind": "ALARM", "title": "Alarm recovery", "current": "What happened",
+  "steps": [
+    {"title": "What happened", "state": "NOW",
+     "text": "Cassette Not Attached: the cassette came off while delivering. Delivery has stopped. …", "actions": []},
+    {"title": "Reset the alarm (the pump restarts)", "state": "NOW",
+     "text": "Once the cause is fixed: Reset the alarm (alarmReset 0x0D00). …", "actions": ["ALARM_RESET"]},
+    {"title": "The pump restarts", "state": "LATER", "text": "…", "actions": []},
+    {"title": "Re-arm on the same link", "state": "DONE", "text": "Armed; commands are answered.", "actions": []},
+    {"title": "Cassette attached and self-tested", "state": "NOW", "text": "…", "actions": []},
+    {"title": "Same cassette or a new one?", "state": "LATER", "text": "Did you put the same cassette back, or a new one?",
+     "actions": ["SAME_CASSETTE", "NEW_CASSETTE"]},
+    {"title": "Line fixed, or infusion set changed?", "state": "LATER", "text": "…", "actions": []},
+    {"title": "Verify settings", "state": "LATER", "text": "verifyTherapySettings 0x800F must answer 01 before basal starts.", "actions": []},
+    {"title": "Start basal", "state": "LATER", "text": "…", "actions": []}
+  ],
+  "choices": {"sameCassette": null, "lineFixed": null, "changeCommandSent": false, "alarmResetSent": false}
+}
+```
+
+Each action maps to a route: `ALARM_RESET` → `/pump/alarm-reset`, `SILENCE` → `/pump/silence`,
+`STOP_BASAL` → `/pump/stop-basal`, `BATTERY_CHANGE` → `/pump/battery-change`, `REARM` → `/pump/rearm`,
+`ARM` / `STORE_KEY` → `/setup/arm`, `CONFIGURE` → `/settings/configure`, `VERIFY` → `/settings/verify`,
+`IMPORT_SETTINGS` → `/settings/import`, `LOAD_BENCH_PRESET` → `/settings/preset?name=bench-replay`,
+`SAME_CASSETTE` / `NEW_CASSETTE` / `LINE_FIXED` / `SET_CHANGED` → `/recovery/choice`,
+`ADJUST_VOLUME` → `/pump/cassette-volume`, `START_BASAL` → `/pump/resume-basal`,
+`OPEN_CASSETTE_SETUP` → the `/setup/*` stages; `OPEN_CONNECT`, `OPEN_ALARM_WIZARD` and
+`OPEN_BATTERY_WIZARD` open a page or another wizard.
+
+#### `POST /recovery/begin?kind=KIND`
+
+Starts a wizard's record of choices (keeps nothing from an earlier recovery) and notes the pump's
+`resetCount`, so a later restart is recognised. Answers with the plan, plus `"ok": true`. App only.
+`400` without a valid `kind`.
+
+#### `POST /recovery/choice?sameCassette=true|false&lineFixed=true|false`
+
+changed?". A new cassette or a changed set turns the recovery into a new-cassette set-up at once (fill and
+prime are required again), exactly like the app's **New cassette** and **Infusion set changed** buttons; no
+separate `POST /setup/new-cassette` is needed.
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/recovery/choice?sameCassette=true"
+# -> 200 {"ok":true,"action":"recovery-choice","result":"recovery choice: same cassette","snapshot":{…}}
+```
+
+`400` when neither parameter is given.
+
+#### Recovery commands
+
+Each route sends one command, once, through the therapy-number path, and answers like the stage
+actions: `{"ok", "action", "result" | "error", "snapshot"}`. A refusal by a pump condition, a NACK
+(`"refused: …"`), a lost answer (`"… - read the status and the pump log before deciding; nothing was
+resent"`) or an unsendable command (`"not sent: …"`) is `ok: false`.
+
+| Route | Sends | Notes | App control |
+|---|---|---|---|
+| `POST /pump/stop-basal` | `stopBasal 0x8103` | a stop: refused only when nothing can be sent | **Suspend Insulin Delivery** (Pump Menu, battery-change wizard) |
+| `POST /pump/resume-basal` | `verifyTherapySettings 0x800F`, then `startBasal 0x8100` | from the stored settings; refused when verify answers `00` | **Resume basal**, **Start basal** in a wizard |
+| `POST /pump/silence` | `silenceAlarms 0x0700` (therapy number only) | not yet sent on the bench; check status byte 91 bit `0x04` afterwards | **Silence the alarm**, Pump tools |
+| `POST /pump/battery-change` | `batteryChange 0x8805`, or `cassetteChange 0x8804` on firmware older than RIS 13.54 | refused while basal runs; the pump-side effect of `0x8805` is not yet confirmed | battery-change wizard, Pump tools |
+| `POST /pump/cassette-change` | `cassetteChange 0x8804` (therapy number only) | refused while basal runs; the pump stays in cassette-change mode until it restarts | **Change cassette…**, Pump tools |
+| `POST /pump/cassette-volume?units=290` (or `volumeUe2=`) | `adjustStartingCassetteVolume 0x8002`, `u16` 0.01 U | 0.01–300.00 U; refused when a fill would be | **Correct volume** |
+| `POST /pump/clear-alert?mask=0040` | `clearPumpAlert 0x0400` + `u16` mask | `mask` is hex, `0x0001`–`0xFFFF` | **Clear** on an alert banner, Pump tools |
+| `POST /pump/clear-notice?mask=0010` | `clearPumpNotice 0x0402` + `u16` mask | as above | **Clear** on a notice banner, Pump tools |
+| `POST /pump/rearm` | arm on the existing link with the stored key, then a read-only log read | for a restart whose automatic re-arm failed | **Re-arm now**, Pump tools |
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/pump/battery-change"
+# -> 200 {"ok":false,"action":"battery-change","error":"basal is running: stop basal (Suspend Insulin Delivery) first","snapshot":{…}}
+curl -s -X POST "http://127.0.0.1:8090/pump/stop-basal"
+# -> 200 {"ok":true,"action":"stop-basal","result":"stopBasal accepted (0x8103); confirm the basal rate 0 in the next status","snapshot":{…}}
+curl -s -X POST "http://127.0.0.1:8090/pump/battery-change"
+# -> 200 {"ok":true,"action":"battery-change","result":"batteryChange accepted (0x8805): remove the cassette, change the battery, attach the same cassette","snapshot":{…}}
+```
+
+**DANGER (HIGH)** for stop / resume basal and the change commands: they stop or start delivery, or put
+the pump in a state it leaves only by restarting.
+
+`0x0E00`–`0x0E02` (acknowledge notification audio) are refused by every command route, including
+`/pump/command` and `/pump/command-token` (which reports `NOT_SENT`), before a frame is sealed: the pump refuses them as invalid commands. Use
+`/pump/silence` and the clear routes instead.
+
+### 5.13 Retired
 
 #### `POST /command` → **HTTP 410 Gone**
 
@@ -1379,7 +1841,7 @@ curl -s -i -X POST "http://127.0.0.1:8090/command?opcode=0310&seq=1"
 
 ### 6.0 Pair a pump from nothing, then arm
 
-Full human procedure (physical pump steps, official-app boundary): [Pairing and setup](pairing-and-setup.md).
+Full human procedure (physical pump steps, registration boundary): [Pairing and setup](pairing-and-setup.md).
 Bridge-only version, `GATT`-level operations included:
 
 ```bash
@@ -1412,7 +1874,7 @@ Notes:
 
 - The pump only advertises in short windows. `connect` will fail if the window closed; hold the
   button again and retry.
-- If the pump is still bonded to another phone/official app, it may refuse this bond, and the old
+- If the pump is still bonded to another phone or the vendor's app, it may refuse this bond, and the old
   bond must be removed on that device.
 - A wrong LTSS yields `armed:false` (the frames never decrypt), not a false success. Nothing is left
   armed.
@@ -1488,6 +1950,32 @@ This confirmed route needs an armed session; the pairing-mode form is
 `POST /pump/replacement?unarmed=true` (above). Open questions about adoption are in
 [Pairing and setup §9](pairing-and-setup.md#9-open-questions-blob-adoption-and-pump-binding).
 
+### 6.6 Alarm recovery on the same cassette
+
+```bash
+BASE=http://127.0.0.1:8090
+curl -s $BASE/pump/conditions                       # ALARM, suggestedWizard ALARM
+curl -s -X POST "$BASE/recovery/begin?kind=ALARM"   # plan from the live state
+# fix the cause physically (reattach the cassette / clear the line), then:
+curl -s -X POST $BASE/pump/alarm-reset              # the pump restarts; the app re-arms by itself
+curl -s "$BASE/recovery?kind=ALARM"                 # wait for re-arm + self-test steps to be DONE
+curl -s -X POST "$BASE/recovery/choice?sameCassette=true&lineFixed=true"
+curl -s -X POST $BASE/settings/verify               # must say verify=01
+curl -s -X POST $BASE/pump/resume-basal             # verify + startBasal; no fill, no prime
+curl -s $BASE/pump/ready                            # confirm "delivering basal …"
+```
+
+### 6.7 Move the settings to a new phone
+
+```bash
+# old phone
+curl -s $BASE/settings/export > twiistoff-settings.json
+# new phone (after bonding / entering the key and arming)
+curl -s -X POST --data @twiistoff-settings.json $BASE/settings/import
+curl -s -X POST $BASE/settings/verify               # 01: the pump holds them; 00: configure or find the right export
+curl -s -X POST $BASE/settings/configure            # only if verify answered 00 or the pump is unconfigured
+```
+
 ---
 
 ## 7. Errors, traps and gotchas
@@ -1510,6 +1998,10 @@ This confirmed route needs an armed session; the pairing-mode form is
 | `arm` reports a **previous** session salt / `armed:true` then `GET /pump/state` says `armed:false` | The app restarted (reinstall/update) under a live pump link and attached to the inherited link; the pump kept serving the old session. Fixed: `/connect` recycles the inherited link on the first connect after a process start, session state is reset at every boundary, and `arm` only reports success after a sealed `pumpStatus` arrives. If you still see it: `POST /disconnect`, `POST /connect`, then arm. |
 | NACK `0x13EE` on a bolus (`0x8400`) | **Range check failed, not the delivery gate.** The pump rejected an argument outside its limits — most often `normalBolus_UE2` (bytes 4–5) above the max bolus. The NACK's `debugValue1` is the offending value and `debugValue3` the limit (measured: 2560 vs 600 = 25.60 U over the 6.00 U max). Correct the payload; `verifyTherapySettings` does not change it. |
 | A "0.1 U" bolus is refused `0x13EE` | Byte-offset trap: `normalBolus_UE2` is **bytes 4–5**. `…00000A00…` writes `0x0A00 = 2560` = 25.60 U, which the pump refuses as over max bolus; 0.10 U is `0A 00` at bytes 4–5 — see the payload table in [Delivery](../driver/delivery.md#bolus-payload-0x8400). The corrected value is accepted with `0x8480` and the pump log records `deliveredVolume = 10`. |
+| `/setup/basal` or `/pump/resume-basal`: "verifyTherapySettings (0x800F) answered 00" | The pump's settings differ from the app's copy (a pairing cleared them, or another phone set them). `POST /settings/configure`, or import the export that matches and verify again. |
+| `/setup/prime-complete` refused at priming state 1 | The prime was stopped before the pump's minimum volume. `POST /setup/prime` again (prime more), stop when drops form, then complete at state 3. |
+| `… refused: The pump's closed loop is ON …` | The pump doses by itself while its loop is on, so every delivery start is refused. Write the loop off: `POST /settings/set` with `{"closedLoop": false}`. |
+| `/pump/battery-change` or `/pump/cassette-change`: "basal is running" | Stop basal first (`POST /pump/stop-basal`). |
 | `pumpStatus` delivered UE2 reads 0 for a 0.1 U bolus | That field (bytes 56–57) tracks *live progress* while a bolus is running. A 0.1 U delivery finishes in well under one 5 s status interval, so no broadcast lands inside it; confirm delivery with `lastBolusVolume_UE2` (bytes 70–71) and the pump log's `0x005B NORMAL_BOLUS_COMPLETED` (`deliveredVolume`/`requestedVolume`, UE2). A 1.00 U bolus shows progress normally (0 → 20 → 38 → … → 100). |
 
 ---
@@ -1529,5 +2021,11 @@ This confirmed route needs an armed session; the pairing-mode form is
 | `protocol/RawWire.kt` | Pre-sealed wire hex parsing and 255-byte cap |
 | `ble/MtuPolicy.kt` | MTU 247 requirement and error messages |
 | `ble/PumpBleManager.kt` | Scan/connect/GATT/read/write/subscribe/MTU primitives; `connectAndAwait` inherited-link recycle |
-| `MainViewModel.kt` | Same operations for the phone UI (Dev → Raw / Provision, Settings → Pump clock) |
+| `pump/SetupRunner.kt` | The shared executor behind `/setup/*`, `/settings/*` writes, `/recovery/*` and the recovery command routes; the app's wizards and settings pages call the same methods |
+| `pump/PairingFlow.kt` | Stage order, per-action gates and the cassette set-up stages (`GET /setup`) |
+| `pump/PumpSettings.kt` / `pump/SettingsStore.kt` | The 20 stored settings, wire encoders, bounds, presets, the 42-byte verify record, the export format; persistence and the "unwritten" set |
+| `pump/PumpConditions.kt` | The condition table behind `GET /pump/conditions` and every refusal |
+| `pump/RecoveryWizards.kt` | The wizard plans behind `GET /recovery` |
+| `pump/RisGate.kt` | Firmware gates (`e5332001` version block) and the never-sent `0x0E00`–`0x0E02` |
+| `MainViewModel.kt` | Same operations for the phone UI (Advanced / Bench → Pump tools / Raw / Provision, Therapy settings, wizards) |
 

@@ -35,7 +35,13 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.applehat.twiistoff.MainViewModel
 import com.applehat.twiistoff.ble.LinkState
-import com.applehat.twiistoff.pump.SettingsStore
+import com.applehat.twiistoff.pump.PumpSettings
+import com.applehat.twiistoff.pump.RecoveryWizards
+import com.applehat.twiistoff.ui.pages.RecoveryHubScreen
+import com.applehat.twiistoff.ui.pages.RecoveryWizardScreen
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import com.applehat.twiistoff.ui.ExportActions
 import com.applehat.twiistoff.ui.HistoryScreen
 import com.applehat.twiistoff.ui.PatternEditorScreen
@@ -65,6 +71,20 @@ fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
     val onTab = Routes.BOTTOM_TABS.any { it.route == currentRoute }
+
+    // After a pairing (or any arm) the pump may have no settings and no prime: pairing mode clears both.
+    // Hand straight from Connect into the cassette set-up wizard once the first status shows that.
+    val pump by vm.pumpState.collectAsState()
+    val handedOff = remember { mutableStateOf(false) }
+    // The same test the automatic reconnect reports (a reconnect at start-up lands here on Connect).
+    val needsSetUp = com.applehat.twiistoff.pump.AutoReconnect.needsSetUp(pump)
+    LaunchedEffect(pump.armed, needsSetUp, currentRoute) {
+        if (!pump.armed) handedOff.value = false
+        if (needsSetUp && !handedOff.value && currentRoute == Routes.CONNECT) {
+            handedOff.value = true
+            navController.navigate(Routes.SETUP)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -103,7 +123,7 @@ fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             // Sacred stops / alarms, reachable from every screen.
-            Box(Modifier.padding(horizontal = 12.dp)) { BannerStack(vm) }
+            Box(Modifier.padding(horizontal = 12.dp)) { BannerStack(vm) { route -> navController.navigate(route) } }
             NavHost(navController = navController, startDestination = Routes.CONNECT, modifier = Modifier.fillMaxSize()) {
                 composable(Routes.CONNECT) { ConnectScreen(vm) }
                 composable(Routes.MONITOR) { MonitorScreen(vm) }
@@ -112,19 +132,29 @@ fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
                 composable(Routes.MENU) { MenuScreen(vm, export) { route -> navController.navigate(route) } }
                 composable(Routes.SETUP) { SetUpScreen(vm) { route -> navController.navigate(route) } }
                 composable(Routes.SETTINGS) {
-                    SettingsScreen(vm, onEditPattern = { kind -> navController.navigate(Routes.pattern(kind.name)) })
+                    SettingsScreen(vm, onEditPattern = { p -> navController.navigate(Routes.pattern(p.name)) })
                 }
                 composable(Routes.PUMP_MENU) { PumpMenuScreen(vm) { route -> navController.navigate(route) } }
                 composable(Routes.HISTORY) { HistoryScreen(vm) }
                 composable(Routes.ADVANCED) { BenchScreen(vm, export) }
+                composable(Routes.RECOVERY) { RecoveryHubScreen(vm) { route -> navController.navigate(route) } }
+                composable(
+                    Routes.RECOVERY_WIZARD,
+                    arguments = listOf(navArgument(Routes.RECOVERY_ARG) { type = NavType.StringType }),
+                ) { entry ->
+                    val kind = entry.arguments?.getString(Routes.RECOVERY_ARG)
+                        ?.let { runCatching { RecoveryWizards.Kind.valueOf(it) }.getOrNull() }
+                        ?: RecoveryWizards.Kind.CONFIGURE
+                    RecoveryWizardScreen(vm, kind) { route -> navController.navigate(route) }
+                }
                 composable(
                     Routes.PATTERN,
                     arguments = listOf(navArgument(Routes.PATTERN_ARG) { type = NavType.StringType }),
                 ) { entry ->
-                    val kind = entry.arguments?.getString(Routes.PATTERN_ARG)
-                        ?.let { runCatching { SettingsStore.PatternKind.valueOf(it) }.getOrNull() }
-                        ?: SettingsStore.PatternKind.Basal
-                    PatternEditorScreen(vm, kind, onBack = { navController.popBackStack() })
+                    val pattern = entry.arguments?.getString(Routes.PATTERN_ARG)
+                        ?.let { runCatching { PumpSettings.Pattern.valueOf(it) }.getOrNull() }
+                        ?: PumpSettings.Pattern.BASAL
+                    PatternEditorScreen(vm, pattern, onBack = { navController.popBackStack() })
                 }
             }
         }

@@ -4,12 +4,12 @@ package com.applehat.twiistoff.protocol
  * Decoders for the two other pump status pushes:
  * `loopStatus` (0x8705) and `cgmStatus` (0x8304). `pumpStatus` (0x0200) is decoded in `PumpLink`.
  *
- * Cross-checked against 2,481 loopStatus / 739 cgmStatus plaintext pushes:
- *
- * - Field **names and order** are as listed below.
- * - Field **widths** are NOT pinned. Only the offsets marked "anchored" below are pinned by data;
- *   everything else is kept as raw bytes. Do not gate therapy on any field here until a bench capture
- *   with an active loop / paired CGM confirms it. See docs/driver/state-model.md.
+ * `loopStatus` is a 27-byte payload with every offset known: ringColor 0, ringGrayReason 1,
+ * calculationStage 2, loopError 3, notice / alert / urgent-alert u16 at 4 / 6 / 8, workout and pre-meal
+ * flags 10 / 11, glucose target override (u32 start, u16 minutes, u16 low, u16 high) 12-21,
+ * lastLoopCompleteTime u32 22-25, notificationAudioBitField 26 (no reserved byte on the wire). Fitted on
+ * 2,342 pushes; the middle fields were 0 throughout (closed loop off), so do not gate therapy on them.
+ * `cgmStatus` keeps raw bytes (the CGM string block is not split). See docs/driver/status-fields.md.
  */
 object StatusPushes {
 
@@ -55,7 +55,28 @@ object StatusPushes {
         val notificationAudioBits: Int?,
         /** True when the payload has the 27-byte size every corpus push had. */
         val expectedLength: Boolean,
+        /** Bytes 4-5 / 6-7 / 8-9: loop notice, alert and urgent-alert bit fields (u16). */
+        val noticeBits: Int? = null,
+        val alertBits: Int? = null,
+        val urgentAlertBits: Int? = null,
+        /** Bytes 10 / 11: workout preset / pre-meal preset active. */
+        val workoutPresetActive: Boolean? = null,
+        val preMealActive: Boolean? = null,
+        /** Bytes 12-15: glucose target override start (u32, pump epoch); 16-17 duration (min); 18-19 / 20-21 low / high (mg/dL x100). */
+        val targetOverrideStartPumpSeconds: Long? = null,
+        val targetOverrideMinutes: Int? = null,
+        val targetOverrideLowE2: Int? = null,
+        val targetOverrideHighE2: Int? = null,
     ) {
+        /** `ringColor` name (0 gray, 1 green; others by number). */
+        val ringColorName: String? get() = ringColor?.let { RING_COLOR.getOrElse(it) { "color $it" } }
+
+        /** `ringGrayReason` name. */
+        val grayReasonName: String? get() = ringGrayReason?.let { GRAY_REASON.getOrElse(it) { "reason $it" } }
+
+        /** `calculationStage` name. */
+        val calculationStageName: String? get() = calculationStage?.let { CALCULATION_STAGE.getOrElse(it) { "stage $it" } }
+
         /** Unix seconds of [lastLoopCompletePumpSeconds], or null when absent/zero. */
         val lastLoopCompleteUnixSeconds: Long?
             get() = lastLoopCompletePumpSeconds?.takeIf { it > 0 }?.let { it + PUMP_EPOCH_UNIX }
@@ -65,8 +86,18 @@ object StatusPushes {
             get() = (lastLoopCompletePumpSeconds ?: 0L) == 0L && middleHex?.all { it == '0' } != false
     }
 
+    /** `ringColor` values seen (0 gray, 1 green). */
+    val RING_COLOR = listOf("gray", "green")
+
+    /** `ringGrayReason` values. */
+    val GRAY_REASON = listOf("Initializing", "Basal Idle", "Waiting for Loop Complete", "Waiting for Glucose", "N/A")
+
+    /** `calculationStage` values. */
+    val CALCULATION_STAGE = listOf("completed", "calculating")
+
     fun decodeLoopStatus(p: ByteArray): LoopStatus {
         fun u8(i: Int): Int? = if (i < p.size) p[i].toInt() and 0xFF else null
+        fun u16(i: Int): Int? = if (i + 1 < p.size) (p[i].toInt() and 0xFF) or ((p[i + 1].toInt() and 0xFF) shl 8) else null
         val ts = if (p.size >= 26) u32(p, 22) else null
         return LoopStatus(
             payloadHex = p.hex(),
@@ -79,6 +110,15 @@ object StatusPushes {
             lastLoopCompletePumpSeconds = ts,
             notificationAudioBits = u8(26),
             expectedLength = p.size == LOOP_STATUS_PAYLOAD_BYTES,
+            noticeBits = u16(4),
+            alertBits = u16(6),
+            urgentAlertBits = u16(8),
+            workoutPresetActive = u8(10)?.let { it != 0 },
+            preMealActive = u8(11)?.let { it != 0 },
+            targetOverrideStartPumpSeconds = if (p.size >= 16) u32(p, 12) else null,
+            targetOverrideMinutes = u16(16),
+            targetOverrideLowE2 = u16(18),
+            targetOverrideHighE2 = u16(20),
         )
     }
 

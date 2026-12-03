@@ -27,6 +27,7 @@ import com.applehat.twiistoff.ui.components.SectionCard
 
 /** The Advanced / Bench surface — raw/unsafe power-user tools, reached only through the Menu gate. */
 private enum class BenchTab(val label: String) {
+    Tools("Pump tools"),
     Raw("Raw command"),
     Gatt("GATT explorer"),
     Blob("Provisioning blob"),
@@ -36,7 +37,7 @@ private enum class BenchTab(val label: String) {
 
 @Composable
 fun BenchScreen(vm: MainViewModel, export: ExportActions) {
-    var tab by remember { mutableStateOf(BenchTab.Raw) }
+    var tab by remember { mutableStateOf(BenchTab.Tools) }
 
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -48,6 +49,7 @@ fun BenchScreen(vm: MainViewModel, export: ExportActions) {
             }
         }
         when (tab) {
+            BenchTab.Tools -> PumpToolsPanel(vm)
             BenchTab.Raw -> RawCommandPanel(vm)
             BenchTab.Gatt -> DeviceScreen(vm, export)
             BenchTab.Blob -> ProvisionScreen(vm)

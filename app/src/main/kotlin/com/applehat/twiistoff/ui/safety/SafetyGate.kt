@@ -2,6 +2,7 @@ package com.applehat.twiistoff.ui.safety
 
 import com.applehat.twiistoff.ble.ConnectionStatus
 import com.applehat.twiistoff.ble.LinkState
+import com.applehat.twiistoff.pump.PumpConditions
 import com.applehat.twiistoff.pump.PumpLink
 
 /**
@@ -37,7 +38,9 @@ object SafetyGate {
     }
 
     /**
-     * Compute the blockers for starting a delivery (bolus / basal / prime / temp basal).
+     * Compute the blockers for one kind of delivery start ([command]: bolus, start basal, temp basal,
+     * prime, cannula fill), from the shared condition table ([PumpConditions]) so the gate, the banners,
+     * the wizards and the REST bridge state the same reason.
      *
      * [amountOutOfRange] lets a caller fold a per-action range check (e.g. a bolus amount above the
      * pump's max) into the same gate, so one disabled button explains both a system blocker and a bad
@@ -47,76 +50,13 @@ object SafetyGate {
         status: ConnectionStatus,
         state: PumpLink.State,
         amountOutOfRange: String? = null,
+        command: PumpConditions.CommandClass = PumpConditions.CommandClass.BOLUS,
     ): SafetyStatus {
-        val blockers = mutableListOf<Blocker>()
-
-        if (status.state != LinkState.CONNECTED) {
-            blockers.add(Blocker("Not connected", "Open Connect and finish Scan → Connect → Bond."))
-            // Nothing below is meaningful without a link; return early.
-            return SafetyStatus(blockers)
-        }
-        if (!state.armed) {
-            blockers.add(Blocker("Channel not armed", "Arm the session with the LTSS on the Connect page."))
-            return SafetyStatus(blockers)
-        }
-        if (state.pumpState == null) {
-            blockers.add(Blocker("No pump status yet", "Wait for the pump's first sealed status broadcast."))
-            return SafetyStatus(blockers)
-        }
-        val lastAt = state.lastStatusAtMs
-        if (lastAt == null) {
-            blockers.add(Blocker("No pump status timestamp", "Wait for the next sealed status broadcast."))
-            return SafetyStatus(blockers)
-        }
-        val age = System.currentTimeMillis() - lastAt
-        if (age > STALE_STATUS_MS) {
-            blockers.add(Blocker("Pump status is stale (${age / 1000}s old)", "Check the link; wait for a fresh status before delivering."))
-            return SafetyStatus(blockers)
-        }
-
-        if (state.commandPath.blocksTherapy) {
-            blockers.add(
-                Blocker(
-                    "Command path held: " + state.commandPath.label,
-                    "Wait for the automatic re-arm after the pump reboot, or re-arm (POST /pump/arm with an empty body uses the stored LTSS).",
-                ),
-            )
-        }
-
-        val alarm = state.alarmBits ?: 0
-        if (alarm != 0) {
-            blockers.add(
-                Blocker(
-                    "Pump Alarm: " + com.applehat.twiistoff.protocol.ProtocolStatus.alarmText(alarm, state.alarmCode),
-                    "Clear the alarm condition on the pump before delivering.",
-                ),
-            )
-        }
-
-        val selfTest = state.selfTestPercent
-        if (selfTest != null && selfTest in 1..99) {
-            blockers.add(Blocker("Pump self-check running ($selfTest%)", "Wait for the startup self-test to reach 100%."))
-        }
-
-        if (com.applehat.twiistoff.pump.PairingFlow.primingActiveForDisplay(state.primingStatus)) {
-            blockers.add(Blocker("Pump is priming", "Finish or stop the prime before delivering."))
-        }
-
-        if (state.closedLoopEnabled == true) {
-            blockers.add(
-                Blocker(
-                    "Pump closed loop is ENABLED",
-                    "The pump can dose on its own — turn the loop off (Adjust → Loop) before manual delivery.",
-                ),
-            )
-        }
-
-        if (bolusActive(state)) {
-            blockers.add(Blocker("A bolus is already delivering", "Let it finish or stop it before starting another."))
-        }
-
+        val result = PumpConditions.evaluate(
+            PumpConditions.Input(connected = status.state == LinkState.CONNECTED, ltssStored = true, state = state),
+        )
+        val blockers = result.blockersFor(command).map { Blocker(it.text, it.action) }.toMutableList()
         amountOutOfRange?.let { blockers.add(Blocker(it, "Enter an amount within the pump's accepted range.")) }
-
         return SafetyStatus(blockers)
     }
 

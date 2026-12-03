@@ -22,17 +22,17 @@ Related: [Bonding and export](bonding-and-export.md) · [Bench testing](bench-te
 | **Registration (LTSS + replacement blob)** | ❌ **external** | Done by the vendor's app and service, which issue the pump a signed credential blob and its key (LTSS). TwiistOff has no network path and must not be given cloud credentials. The stage is shown as an external BLOCKED step with the reason. |
 | Import the resulting blob + LTSS | ✅ | Blob saved in app prefs, LTSS in prefs; `POST /setup/blob?confirm=true`, `POST /setup/arm`; see §4. |
 | Arm the encrypted session | ✅ | MTU 247, `e5332024` salt + `e5332023` start sequence, arm byte, sealed `pumpStatus` handshake. |
-| Pump self-check | 👀 observed | Pump-driven, **started by attaching a cassette** (no command): `pumpStatus` byte 15 ramps to 100 % in ~11 s, `pumpState` `0x0009` while running / `0x0029` complete on an unconfigured pump. There is **no separate self-test notify protocol**: byte 15 is the whole signal (§3). |
-| Declare fill (new cartridge) | ✅ verified | `resetPrime` 0x8903 then `setStartingCassetteVolume` 0x8003; 300 U = wire `30 75` (reads back as 290.00 U); optional `0x8002` adjust. **Bench-verified from TwiistOff 2026-12-02** (`POST /setup/fill`). |
-| Prime / stop prime / prime complete | ✅ verified | 0x8900 → 0x8901 → 0x8902; `primingStatus` 2 → 3 → idle, `pumpState` 0x0029 → 0x0039. **Bench-verified from TwiistOff 2026-12-02** (~1.76 U per 5 s push). |
-| Configure a fresh pump (20 settings writes) | ⚠️ manual | A fresh pump answers verify `00` until its settings are written (`configurationState 0 → 0x1FFF`). The 20 writes were bench-verified 2026-12-02 but are **not a wizard step**: send them from Settings or over REST ([Setup and recovery §6.1](../driver/setup-and-recovery.md#61-fresh-pair--running)). |
-| Verify settings + start basal | ✅ verified | `0x800F` answers `01` on a configured pump, then `0x8100` with the 42-byte record; basal running confirmed by the reservoir counting down (2026-12-02). TwiistOff does **not** auto-push settings when verify answers `00`. |
-| Recover after a cassette removal / occlusion | ✅ verified | `alarmReset` → reboot → automatic re-arm → verify → `startBasal`, **no fill, no prime** on the same cassette ([Setup and recovery §6.2](../driver/setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion)). |
+| Attach the cassette (self-test) | 👀 observed | Pump-driven, **started by attaching a cassette** (no command): `pumpStatus` byte 15 ramps to 100 % in ~11 s, `pumpState` `0x0009` while running / `0x0029` complete on an unconfigured pump. There is **no separate self-test notify protocol**: byte 15 is the whole signal (§3). |
+| Declare fill (new cassette) | ✅ verified | `resetPrime` 0x8903 then `setStartingCassetteVolume` 0x8003; 300 U = wire `30 75`. The pump **shows 10 U less** than declared (300 U reads as 290.00 U); `0x8002` corrects the volume later. **Bench-verified from TwiistOff 2026-12-02** (`POST /setup/fill`). |
+| Prime / stop prime / prime complete | ✅ verified | 0x8900 → 0x8901 → 0x8902; `primingStatus` 2 → 3 → idle, `pumpState` 0x0029 → 0x0039. Prime complete is accepted only at priming state 3 (minimum volume met); otherwise prime more. **Bench-verified from TwiistOff 2026-12-02** (~1.76 U per 5 s push). |
+| Configure pump (20 settings writes) | ✅ wizard step | Pairing mode clears the pump's settings (and its prime), so this is needed after **every** pairing, not only on a new pump. A pump answers verify `00` until its settings are written (`configurationState 0 → 0x1FFF`). **Configure pump** writes all 20 of the app's stored settings in one run and re-verifies ([Setup and recovery §6.0](../driver/setup-and-recovery.md#60-configure-the-20-settings-writes)). |
+| Verify settings + start basal | ✅ verified | `0x800F` must answer `01`, then `0x8100` with the 42-byte record; basal running confirmed by the reservoir counting down (2026-12-02). Starting at a rate that differs from the stored basal pattern first rewrites the pattern to that rate all day, after a confirmation. |
+| Recover after a cassette removal / occlusion | ✅ verified | `alarmReset` → restart → automatic re-arm → verify → `startBasal`, **no fill, no prime** on the same cassette; the **Alarm recovery** wizard walks it ([Setup and recovery §6.2–6.3](../driver/setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion)). |
 | Optional cannula fill / stop | 🧪 commands built, not bench-tested | `0x820A` (0.70 U = `46 00 00`) and stop `0x8202` (**not bench-verified**). |
 | Registration / obtaining the LTSS | ❌ | External; see §7. |
 | A blob written by TwiistOff being adopted | ❌ | Open (adoption, pump binding); see §9. |
 
-Everything above is shown live on the **Connect** and **Set Up** pages, which follow the passive
+Everything above is shown live on the **Connect** page and the **Cassette set-up** wizard, which follow the passive
 `pumpStatus` stream and are **peer drivers** of the same stages as the REST bridge — tap on the phone
 or script it over HTTP and the other side sees the same state. Ordering is enforced by the state
 machine (`pump/PairingFlow.kt`), not by the driver.
@@ -59,15 +59,16 @@ later advertising window on an already-paired pump (after a link drop), not how 
 **Materials / physical steps:**
 
 - Pump with a charged battery (a fresh cell makes the power-cycle signature obvious).
-- **Cassette OFF** for the whole pairing/self-check phase.
+- **Cassette OFF** for pairing mode and bonding. Attach it once the session is armed: attaching it
+  starts the pump's self-test.
 - The **pump label** with its serial and 6-digit PIN (the label barcode encodes them as `21` + serial +
   `24` + PIN). No command carries the barcode to the pump; TwiistOff cannot scan it, so type the
   serial/PIN from the label by hand.
 - For the cartridge phase: a new cassette + saline, an infusion set (or skip cannula fill on the
   bench), and the cassette's GS1 label (app-side only, never sent to the pump).
 - To re-pair, remember: a pump-side pairing reset erases the old bond for every phone, including the
-  official app's. TwiistOff can only remove its own Android bond ("Forget bond"). Re-pairing with the
-  official app later typically uses up a cassette — plan it with a cassette change.
+  vendor's app. TwiistOff can only remove its own Android bond ("Forget bond"). Re-pairing with the
+  vendor's app later typically uses up a cassette — plan it with a cassette change.
 
 The pump advertises in windows, so start the scan promptly after the reset and keep the link alive
 once connected.
@@ -88,35 +89,33 @@ physical battery/cassette reset (cassette off)
   -> registration (external): the pump receives a signed credential blob, and the phone holds the
      matching key (LTSS)
   -> session up: read the session salt (e5332024) + starting sequence (e5332023), arm, sealed pumpStatus
-  -> self-check: pumpStatus byte 15 10 -> 100 %, pumpState 0x0009 while running
 ```
 
 The blob is stored on the pump and can be read back over `e5332027` (243/243/123-byte packets plus a
 packet-255 status byte) before any session key exists, on the bonded but unarmed link.
 
-**Phase B — new-cartridge setup:**
+**Phase B — cassette set-up:**
 
 ```
-attach new cassette, choose 300 U
-  -> resetPrime 0x8903 -> setStartingCassetteVolume 0x8003 (wire 30 75)
+attach the cassette -> self-test: pumpStatus byte 15 10 -> 100 %, pumpState 0x0009 while running
+  -> fill the cassette, declare 300 U:
+     resetPrime 0x8903 -> setStartingCassetteVolume 0x8003 (wire 30 75)
      confirmation: reservoir jump (e.g. 240.78 -> 290.00 U), cassetteAge 0, insulinRemaining 96 %
-  -> startCassettePrime 0x8900  (primingStatus 2; primeVolume ramps ~0.88 U/status)
-  -> user stops -> stopPrime 0x8901 (primingStatus 3) -> primeComplete 0x8902
-     (pumpState 0x0029 -> 0x0039)
-  -> verifyTherapySettings 0x800F -> 00 on a fresh pump
-     -> write the whole therapy config
-        (0x8700, 0x8009, 0x8019, 0x801B, 0x801D, 0x800D, 0x800A, 0x800C, 0x8310;
-         configurationState climbs 0x1F00 -> 0x1FFF)
-  -> verify again -> 01 -> startBasal 0x8100 with the 42-byte record
+  -> startCassettePrime 0x8900  (primingStatus 2; primeVolume ramps ~1.76 U per status)
+  -> drops at the cannula end -> stopPrime 0x8901 (primingStatus 3 = minimum volume met;
+     1 = not met yet: prime more) -> primeComplete 0x8902   (pumpState 0x0029 -> 0x0039)
+  -> configure: all 20 settings writes (configurationState 0 -> 0x1FFF), see
+     Setup and recovery §6.0
+  -> verifyTherapySettings 0x800F -> 01 -> startBasal 0x8100 with the 42-byte record
      (pumpState -> 0x007B)
-  -> optional cannula fill 0x820A (setCassetteChangeReminder 0x8017 first)
+  -> optional cannula fill 0x820A
 ```
 
 **What TwiistOff does with this:** phase A's local parts (scan/connect/bond, LTSS import, arm) are
-implemented; registration is external and shown as such. Phase B's command sequence is implemented
-(confirm-gated) and was walked end to end on the bench on 2026-12-02; the settings-push half of the
-verify step is not automated. The self-check is **passive**: TwiistOff shows byte 15 from
-`pumpStatus`, and the self-test itself starts when the cassette is attached.
+implemented; registration is external and shown as such. Phase B is the **Cassette set-up** wizard
+(§5), confirm-gated, and was walked end to end on the bench on 2026-12-02. The self-test is
+**passive**: TwiistOff shows byte 15 from `pumpStatus`, and the self-test itself starts when the
+cassette is attached.
 
 ---
 
@@ -157,31 +156,71 @@ TwiistOff cannot arm a session with the pump (see §7).
 ## 5. Setup in the app, step by step (what a user experiences)
 
 The **Connect** page is one vertical list of gated blocks (Scan → Connect → Bond → MTU 247 →
-Registration → Arm → Ready); the **Set Up** page (Menu → Set Up) carries the new-cartridge steps.
-`GET /setup` reports `wizardStep` / `wizardStepCount` on a 10-stage numbering: 1 pairing mode + connect,
-2 bond, 3 check registration, 4 arm, 5 self-check, 6 declare fill, 7 prime, 8 start basal, 9 cannula fill
-(optional), 10 ready. Each
+Registration → Arm → Ready). The **Cassette set-up** wizard (Menu → Cassette set-up) carries the
+cassette steps. **Pairing mode clears the pump's settings and its prime**, so after a pairing the pump
+is unconfigured and unprimed: once the session is armed and the first status shows that, Connect hands
+straight into the cassette set-up wizard.
+
+`GET /setup` reports `wizardStep` / `wizardStepCount` on an 11-stage numbering: 1 pairing mode +
+connect, 2 bond, 3 check registration, 4 arm, 5 attach the cassette (self-test), 6 fill, 7 prime and
+prime complete, 8 configure pump, 9 verify and start basal, 10 cannula fill (optional), 11 ready. Each
 control calls the same `SetupRunner` method as its REST endpoint, so a later action is disabled on screen
 and refused by REST with `409 blocked at <STAGE>: <reason>` until the earlier stage is done.
+
+### The cassette set-up wizard
+
+One page, one card per step; the current step is highlighted and the page opens on the step the pump
+is actually at (after an app restart, a re-arm or a pairing), because each step reads the pump's own
+state. A **Where the pump is now** card shows pump state, configuration, reservoir and basal.
+
+1. **Attach the cassette (pump self-test).** Attach it firmly; the pump self-tests it by itself (it
+   beeps; about 10 s; `pumpState` `0x0009` while it runs). TwiistOff sends nothing here. In
+   cassette-change mode (`0x0400`) the pump does not self-test until it restarts: use the
+   [cassette-change recovery](../driver/setup-and-recovery.md#63-recovery-wizards).
+2. **Fill: declare the cassette volume.** Fill the cassette, enter how much you put in (default
+   **300 U**) and **Declare fill**: `resetPrime 0x8903` then `setStartingCassetteVolume 0x8003`. The
+   pump cannot measure the fill; it counts down from this number, and it **shows 10 U less** than you
+   declare (300 U shows as 290 U). The page shows that figure before you confirm.
+3. **Prime.** Hold the tubing end over a tissue and **Start prime** (`0x8900`). The prime runs until
+   you stop it, at about 0.35 U per second.
+4. **Drops — stop, then prime complete.** The live primed volume is shown large, with a large
+   **DROPS — STOP** button (`stopPrime 0x8901`): press it as soon as drops form at the cannula end.
+   Then **Drops formed: prime complete** (`0x8902`) — accepted **only at priming state 3** (stopped with
+   the pump's minimum volume met). At state 1 (stopped too early), or if no drops formed, **No drops yet:
+   prime more** starts the prime again.
+5. **Configure pump.** Writes this app's stored settings, all 20, in order, then re-verifies, and lists
+   each write as accepted or refused ([Setup and recovery §6.0](../driver/setup-and-recovery.md#60-configure-the-20-settings-writes)).
+   **Review settings** opens Therapy settings. Done when `configurationState` is `0x1FFF` and verify
+   did not answer `00`.
+6. **Verify and start basal.** **Verify** sends `verifyTherapySettings 0x800F`, which must answer `01`.
+   Enter the basal rate (prefilled when the stored pattern is one rate all day) and **Start basal**: if
+   the rate differs from the stored basal pattern, the confirmation says so and the app first sets the
+   pattern to that rate all day (one `0x8019` write), then verifies and sends `startBasal 0x8100`.
+   Nothing is rewritten without that confirmation.
+7. **Fill cannula (optional).** After basal starts: **Fill cannula 0.70 U** (`0x820A`) for a newly
+   inserted infusion set, **STOP CANNULA FILL** (`0x8202`), or **Skip** on the bench.
+
+On a cassette that is already set up, the page offers **Suspend delivery** and **Change cassette…**
+(`cassetteChange 0x8804`, then the cassette-change recovery: the pump takes a new cassette after it
+restarts). When the pump is not primed it offers **Start a new-cassette set-up**, which makes fill and prime
+required even if the pump later reports an old prime.
+
+### Stage reference
 
 | Stage | You do physically | Where in the app | REST equivalent | Succeeds when |
 |---|---|---|---|---|
 | Pairing mode + connect | Remove the cassette, remove/reinsert the battery (pump power-cycles), then pick the pump | Connect → **Scan**, **Connect** blocks | `POST /setup/scan`, `POST /setup/connect?address=` | Link `CONNECTED` |
 | Bond | Enter the 6-digit label PIN in the dialog | Connect → **Bond (label PIN)** | `POST /setup/bond?pin=NNNNNN` | bond state `BONDED` |
 | MTU | — | Connect → **MTU 247** (already 247 on a bonded reconnect: nothing to do) | `POST /mtu?value=247` | MTU 247 |
-| Check registration | Nothing (or register the pump with the official app if it is fresh) | Connect → **Registration**: Detect (read-only), Read blob back, or **Skip — already registered** | `POST /setup/registration?detect=true`, `POST /setup/registration?ack=true&registered=true/false`, `POST /setup/blob?...&confirm=true`, `POST /setup/write-blob?confirm=true` | Detected via `e5332027` packet-255 status (`0x00` registered / `0x09`,`0x0A` fresh); advances only after your explicit choice — never silently skipped |
+| Check registration | Nothing (or register the pump with the vendor's app if it is fresh) | Connect → **Registration**: Detect (read-only), Read blob back, or **Skip — already registered** | `POST /setup/registration?detect=true`, `POST /setup/registration?ack=true&registered=true/false`, `POST /setup/blob?...&confirm=true`, `POST /setup/write-blob?confirm=true` | Detected via `e5332027` packet-255 status (`0x00` registered / `0x09`,`0x0A` fresh); advances only after your explicit choice — never silently skipped |
 | Arm | Paste your LTSS (from the pump's own registration) | Connect → **Arm (LTSS)** → Arm channel | `POST /setup/arm` (body LTSS, or empty = stored LTSS) | `armed:true`; a sealed `pumpStatus` arrives |
-| Self-check | **Attach the cassette**; hands away, wait | Monitor / the status banner (pumpStatus byte 15) | `POST /setup/selfcheck` (passive) | byte 15 = 100 %; `pumpState` `0x0029` (unconfigured) or `0x002B` (configured) |
-| Declare fill | Cassette attached and filled with saline | Set Up → **Declare fill 300 U** | `POST /setup/fill?units=300` (sends resetPrime 0x8903 then 0x8003) | reservoir reads ~290.00 U, cassette age 0 |
-| Prime | Have tubing ready; keep Stop Prime reachable | Set Up → **Start Prime** → **Stop Prime** → **Prime complete** (only once drops formed) | `POST /setup/prime`, `POST /setup/stop-prime`, `POST /setup/prime-complete` | primingStatus 2 → 3 → idle; prime-done bit set |
-| Configure (fresh pump only) | — | Settings editors + **Check pump vs app** (no single "configure" action yet) | individual `POST /pump/command-token` writes | verify answers `01`; `configurationState 0x1FFF` |
-| Start basal | — | Set Up → **Start Basal (verify first)** | `POST /setup/basal[?rate=]` | verify 0x800F = 01 then 0x8100 accepted; basal > 0; `pumpState` 0x007B |
-| Fill Cannula (optional) | Attach an infusion set if used | Menu → Pump Menu → **Fill Cannula 0.70 U** | `POST /setup/cannula-fill?units=0.7`, `/setup/stop-cannula-fill` | handled or skipped (never blocks) |
+| Attach the cassette | **Attach the cassette**; hands away, wait | Cassette set-up → step 1 | `POST /setup/selfcheck` (passive) | byte 15 = 100 %; `pumpState` `0x0029` (unconfigured) or `0x002B` (configured) |
+| Fill | Cassette attached and filled with saline | Cassette set-up → **Declare fill** | `POST /setup/fill?units=300` (sends resetPrime 0x8903 then 0x8003) | reservoir reads ~290.00 U, cassette age 0 |
+| Prime | Tubing end over a tissue; keep DROPS — STOP reachable | Cassette set-up → **Start prime** → **DROPS — STOP** → **Drops formed: prime complete** (or **prime more**) | `POST /setup/prime`, `POST /setup/stop-prime`, `POST /setup/prime-complete` | primingStatus 2 → 3 → idle; prime-done bit set |
+| Configure pump | — | Cassette set-up → **Configure pump** (also Therapy settings → **Rewrite all settings to the pump**) | `POST /setup/configure` | `configurationState 0x1FFF`; verify answers `01` |
+| Verify and start basal | — | Cassette set-up → **Verify**, **Start basal** at the chosen rate | `POST /setup/verify`, `POST /setup/basal[?rate=&setPattern=true]` | verify 0x800F = 01 then 0x8100 accepted; basal > 0; `pumpState` 0x007B |
+| Fill Cannula (optional) | Attach an infusion set if used | Cassette set-up step 7, or Pump Menu → **Fill Cannula 0.70 U** | `POST /setup/cannula-fill?units=0.7`, `/setup/stop-cannula-fill` | handled or skipped (never blocks) |
 | Ready | Disconnect; never leave armed | Connect → **Ready** block / Disconnect | `POST /disconnect` | `DISCONNECTED`; `GET /setup` `complete:true` |
-
-> **Known mismatch:** the bench shows the self-test is started by **attaching the cassette**
-> (no command). Some in-app/stage text still describes the self-check as happening with the cassette off
-> after the power cycle; follow the table above.
 
 A wrong LTSS never leaves a session armed: the pump's frames simply do not decrypt and arm reports
 failure. Prime/basal/fill move the pump — the stop controls are never gated, and pulling the battery
@@ -220,22 +259,25 @@ sleep 10; JS $BASE/bond             # bondState 12 = bonded
 #    record the operator's choice. 0x00 = already registered (normal), 0x09/0x0A = fresh pump.
 PJ "$BASE/setup/registration?detect=true"
 PJ "$BASE/setup/registration?ack=true&registered=true"   # "already registered - skip"
-#    For a fresh pump: register it with the official app first, then ack with registered=false.
+#    For a fresh pump: register it with the vendor's app first, then ack with registered=false.
 #    If you hold the pump's LTSS/blob, import them (blob is stored locally; no pump write):
 PJ "$BASE/setup/blob?blob=$(cat replacement_blob.hex)&confirm=true"
-PJ --data "$LTSS" "$BASE/setup/arm"   # (POST body = LTSS hex)
+curl -s -X POST --data "$LTSS" "$BASE/setup/arm"   # (POST body = LTSS hex)
 
 # 4. attach the cassette now: that starts the pump's self-test (no command).
 #    self-check observes it (passive; waits up to 15 s for byte 15 == 100 %)
 PJ $BASE/setup/selfcheck
 
-# 5. new-cartridge setup (cassette attached and self-tested)
-#    (fresh pump only: write the therapy settings first, or /setup/basal stops at verify 00)
+# 5. cassette set-up (cassette attached and self-tested)
 PJ "$BASE/setup/fill?units=300"
 PJ $BASE/setup/prime
-PJ $BASE/setup/stop-prime
-PJ $BASE/setup/prime-complete      # only after the operator confirms drops formed at the cannula
-PJ $BASE/setup/basal            # optional: &rate=2.0 validates against the app's stored pattern
+PJ $BASE/setup/stop-prime          # when drops form at the cannula end
+JS $BASE/setup                     # pump.primingStatus 3 = minimum volume met; 1 = prime more
+PJ $BASE/setup/prime-complete      # only after the operator confirms drops formed, at priming state 3
+PJ $BASE/setup/configure           # all 20 stored settings, then verify; check every write was accepted
+PJ $BASE/setup/verify              # must say verify=01
+PJ $BASE/setup/basal               # the stored basal pattern
+#  or: PJ "$BASE/setup/basal?rate=2.0&setPattern=true"   # sets the pattern to 2.00 U/h all day first
 PJ "$BASE/setup/cannula-fill?units=0.7"   # optional
 PJ $BASE/setup/stop-cannula-fill          # safety path, always allowed when armed
 
@@ -246,12 +288,12 @@ PJ $BASE/disconnect
 Notes: the wizard is a **peer driver**, not a wrapper — it calls the same `SetupRunner` methods and
 the snapshot's `driver` line records which side (`ui`/`rest`) ran the last action, so you can drive
 half from a script and half from the phone. `GET /setup` never returns the blob or LTSS (metadata
-only) and now includes `wizardStep`, `registration {detectedState, acknowledged}`,
+only) and includes `wizardStep`, `registration {detectedState, acknowledged}`,
 `therapyVerifyMismatch`, and `pump.primeVolumeUe2`. Stop actions (`/setup/stop-cannula-fill`) are
 never ordering-gated on an armed session — one tap, like the delivery STOP buttons.
-`POST /setup/write-blob` needs `confirm=true` and an armed session. `POST /setup/basal` records
-`therapyVerifyMismatch` and returns an explicit Settings-detour error when `0x800F` answers `00`;
-write/confirm the therapy settings in Settings and retry (a one-step config push is not automated here).
+`POST /setup/write-blob` needs `confirm=true` and an armed session. `POST /setup/basal` refuses with an
+explicit error when `0x800F` answers `00` (configure, or import the settings this pump holds, then
+retry), and refuses a `rate` that differs from the stored basal pattern unless `setPattern=true`.
 
 ---
 
@@ -267,8 +309,8 @@ the wizard pauses instead of guessing. What it *does*:
 - **Detect the pump's state** read-only: enable the `e5332027` notify CCCD and read the stored-blob
   framing; the packet-255 status byte is `0x00` when a stored blob exists (already registered) and
   `0x09`/`0x0A` (no data) on a fresh pump. The wizard shows the result and asks you to choose:
-  **"Already registered — skip"** (default for a registered pump) or **"Register with the official app,
-  then continue"**. It is never silently skipped.
+  **Skip — already registered** (the normal case for a registered pump), or register a fresh pump with
+  the vendor's app first and then continue. It is never silently skipped.
 - Accept the LTSS (`POST /setup/arm`, stored locally) and the blob (`POST /setup/blob?confirm=true`,
   stored locally), so you can carry on from the BLE side.
 - Read the stored blob back, and write a blob to the pump (`POST /setup/write-blob` on an armed
@@ -280,18 +322,106 @@ the wizard pauses instead of guessing. What it *does*:
   MTU 247) returns the new blob — which has not happened for any blob TwiistOff wrote.
 
 If your pump has never been registered, you cannot finish phase A in TwiistOff. Register it with the
-official app, then import the LTSS/blob here.
+vendor's app, then import the LTSS/blob here.
 
 ---
 
 ## 8. Re-pairing the same pump (LTSS already known)
 
 Same stages as §5, without the registration work if the pump is already registered: physical
-battery/cassette reset → scan/connect → bond with the label PIN → import/keep LTSS → arm → self-check
-→ fill → prime → stop+complete → verify/start basal. The LTSS is remembered on the phone.
+battery/cassette reset → scan/connect → bond with the label PIN → import/keep LTSS → arm → attach the
+cassette (self-test) → fill → prime → drops — stop → prime complete → configure → verify / start
+basal. The LTSS is remembered on the phone. Pairing mode clears the pump's settings and its prime, so
+**configure is part of every re-pairing**; Connect hands straight into the cassette set-up wizard.
 
 On 2026-11-30 the same key still armed the pump after the pump was registered again; **no LTSS
 rotation was observed** — that is an observation, not proof the key never rotates.
+
+### 8.1 The settings live only in the app
+
+The pump cannot read its therapy settings back. The copy in TwiistOff is the only one, and
+`verifyTherapySettings` only answers whether the pump's settings equal it. So when you change phones
+or reinstall the app, bring the settings with you:
+
+1. On the old phone: Therapy settings → **Export to file** (or **Share**). The export is one JSON
+   object (`"format": "twiistoff-pump-settings"`, `"version": 1`, then every setting with patterns as
+   arrays of wire values); it holds no key and no pump identifiers. Over REST: `GET /settings/export`.
+2. On the new phone: Therapy settings → **Import file** (or **Paste**), or `POST /settings/import` with
+   the export as the body. Importing changes only the app: every setting is marked "not written" until
+   it is written or verified.
+3. Connect and arm, then **Verify**. `01` means the pump already holds these settings; `00` means it
+   does not: **Rewrite all settings to the pump** (Configure), or find the export that matches.
+
+Without an export, the app starts from its bench defaults, and verify answers `00` on a pump that was
+configured with other values. If the pump was set up with the bench replay values, load that preset
+instead of rewriting.
+
+### 8.2 A new phone or a reinstall
+
+The **New phone or reinstall** wizard (Menu → Set-up & recovery wizards) walks it:
+
+- **A reinstall on a phone that is still bonded** only needs the key: enter the pump's LTSS (16 bytes,
+  32 hex characters; stored on this phone only), arm, import the settings export, verify, start basal.
+- **A new phone** has to bond, and bonding needs the pump's pairing mode (cassette off, battery out and
+  in). Pairing mode clears the pump's settings and prime, so after bonding, entering the key and arming,
+  the full cassette set-up follows, with Configure writing the imported settings.
+
+### 8.3 Reconnecting after an app restart
+
+The pump keeps delivering on its own while the app is closed, updated or restarted; only the link and
+the session end. TwiistOff remembers the pump it last armed (its Bluetooth address and advertised name,
+stored on the phone next to the key), and when it starts with a remembered pump and a stored key it
+reconnects and re-arms by itself:
+
+1. **Connect** to the remembered pump: the bonded device first (the bond holds the pump's identity
+   address; the advertising address rotates), a short scan only if that fails, taking only a pump that
+   advertises the remembered name.
+2. **Registration**: recorded as already registered.
+3. **Arm** with the stored key (the arm requests MTU 247).
+4. **First status**, then **readiness**: Connect shows the verdict, e.g.
+   `CAN DELIVER; delivering basal 2.00 U/h`.
+
+This is link set-up only. Nothing that changes delivery or settings is sent: a running basal, a temp
+basal or an alarm on the pump carries on and is shown as it is. If the first status shows the pump
+unconfigured or unprimed (after pairing mode, for example), the app hands over to the cassette set-up
+wizard, as it does after a manual arm.
+
+A failed try is followed by a wait of 20 s, 60 s, then 180 s; after four tries it stops and a
+**Reconnect failed** banner says why, with a **Reconnect** button. While it runs, a banner shows the
+stage and the try. On Connect, the **Previous session** block shows the remembered pump, each stage as
+it runs, **Reconnect** (run it now), **Stop**, the **Reconnect at start-up** switch (on by default; off
+means the app waits for you after a start) and **Forget this pump** (the app stops reconnecting to it;
+the key and the bond stay, and arming once remembers it again). Over REST: `POST /setup/reconnect`,
+`POST /setup/auto-reconnect?enabled=`, `POST /setup/forget-pump`, and the `reconnect` object in
+`GET /setup` and `GET /status` ([REST API](rest-api.md)).
+
+**When it turns itself off.** A reconnect that finds the pump no longer matching this phone's session
+stops at once and turns **Reconnect at start-up** off, so a fresh pairing can go ahead without the app
+reconnecting over it:
+
+- Android no longer holds a bond with the pump, or the pump asks the phone to pair again (pairing mode,
+  the bond was removed, the pump was reset or paired with another phone). The app declines the pairing
+  request it would otherwise leave waiting.
+- The pump answers with a GATT authentication or encryption refusal (bonding required).
+- The pump does not accept the stored key on **two tries in a row** (the arm gets no status sealed with
+  the new session keys): it was reset, re-paired or registered elsewhere, or the key is for another pump.
+  One refusal alone is retried after the usual wait.
+- No valid key is stored.
+
+A banner, **Automatic reconnect turned itself off**, says which of these it saw, with **Turn back on**
+and **Keep off** (keeps it off and clears the banner). The **Previous session** block on Connect shows
+the same reason. A pump that is only out of range, a connect that times out, or a link that drops does
+**not** turn it off: those are retried with the waits above and end in **Reconnect failed**.
+
+**Turning it off by hand.** Some tests need the link to stay down after a restart (walking away from the
+pump, for example). Switch **Reconnect at start-up** off on Connect (Previous session) or on the Menu
+(Session), or `POST /setup/auto-reconnect?enabled=false`; `GET /setup` shows `autoReconnectEnabled`. A
+manual scan, connect or bond (on Connect or over REST) also stops a run that is in progress, without
+changing the setting.
+
+A phone that stored the key before the app remembered pumps adopts its one bonded pump at the first
+start of a build that does, so it reconnects without a manual arm. This check runs once, so a pump
+forgotten later stays forgotten.
 
 ---
 
@@ -313,9 +443,9 @@ Moved to [Troubleshooting](troubleshooting.md).
 ## 11. What TwiistOff does not do
 
 - **Registration** (LTSS + replacement blob) for a first/forced pairing: §7. Always external.
-- **Automated therapy-config push** before basal when `0x800F` answers `00` (the
-  0x8700/0x8009/0x8019/0x801B/0x801D/0x800D/0x800A/0x800C/0x8310 block). TwiistOff exposes the writes
-  individually in Settings and confirms/verifies separately; a one-tap version is not implemented.
+- **Read the pump's settings back** — the pump cannot report them; keep the app's export (§8.1).
+- **Write settings silently.** When verify answers `00`, TwiistOff says so and offers Configure; it
+  never rewrites the pump's settings, or the basal pattern, without the operator's confirmation.
 - **Blob adoption** — open (§9).
 
 ---
@@ -329,5 +459,8 @@ Moved to [Troubleshooting](troubleshooting.md).
   over the `/setup/*` and `/pump/*` routes ([Setup and recovery §6.1–6.2](../driver/setup-and-recovery.md#61-fresh-pair--running)).
 - Pump binding: open (§9).
 - TwiistOff implementation: `pump/PairingFlow.kt` (stage list + ordering gates), `pump/SetupRunner.kt`
-  (shared executor for UI and bridge), `ui/SetupScreen.kt` (live screen), `bridge/RestBridge.kt`
-  (`GET /setup`, `POST /setup/*`), `pump/PumpLink.kt` (arm/status), `pump/ReplacementData.kt`.
+  (shared executor for UI and bridge), `pump/PumpSettings.kt` + `pump/SettingsStore.kt` (the stored
+  settings, configure writes, export / import), `ui/pages/SetUpScreen.kt` (the cassette set-up wizard),
+  `ui/pages/RecoveryScreen.kt` (recovery hub and wizards), `bridge/RestBridge.kt` (`GET /setup`,
+  `POST /setup/*`, `/settings*`, `/recovery*`), `pump/PumpLink.kt` (arm/status),
+  `pump/ReplacementData.kt`.
