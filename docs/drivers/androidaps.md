@@ -63,5 +63,5 @@ Commit before building: the app build refuses a dirty tree.
 
 ## Links
 
-- Code: [applehat/AndroidAPS, `twiist` branch](https://github.com/applehat/AndroidAPS/tree/twiist)
+- Code: [InfusionSet/AndroidAPS, `twiist` branch](https://github.com/InfusionSet/AndroidAPS/tree/twiist)
 - Reference: [What a driver needs](../driver/index.md) · [Status](../status.md)

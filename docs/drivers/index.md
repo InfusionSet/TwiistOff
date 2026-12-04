@@ -10,9 +10,9 @@ TwiistKit. Trio will use TwiistKit too, after its first pass.
 
 | Driver | App | Code | State |
 |--------|-----|------|-------|
-| [AndroidAPS](androidaps.md) | AndroidAPS (Android) | [applehat/AndroidAPS, `twiist` branch](https://github.com/applehat/AndroidAPS/tree/twiist) | Pass 1 in progress |
-| [Loop](loop.md) | Loop (iOS) | [applehat/TwiistKit](https://github.com/applehat/TwiistKit) (pump kit), [applehat/Loop](https://github.com/applehat/Loop) | Pass 1 in progress |
-| [Trio](trio.md) | Trio (iOS) | through [applehat/TwiistKit](https://github.com/applehat/TwiistKit) | Not started; comes after the first TwiistKit pass |
+| [AndroidAPS](androidaps.md) | AndroidAPS (Android) | [InfusionSet/AndroidAPS, `twiist` branch](https://github.com/InfusionSet/AndroidAPS/tree/twiist) | Pass 1 in progress |
+| [Loop](loop.md) | Loop (iOS) | [InfusionSet/TwiistKit](https://github.com/InfusionSet/TwiistKit) (pump kit), [InfusionSet/Loop](https://github.com/InfusionSet/Loop) | Pass 1 in progress |
+| [Trio](trio.md) | Trio (iOS) | through [InfusionSet/TwiistKit](https://github.com/InfusionSet/TwiistKit) | Not started; comes after the first TwiistKit pass |
 
 Loop and Trio share one iOS pump kit, **TwiistKit** (MIT licence). It is written to cover what both apps
 need; Loop is wired to it first.

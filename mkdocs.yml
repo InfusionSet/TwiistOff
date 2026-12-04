@@ -1,8 +1,8 @@
 site_name: TwiistOff
 site_description: Proof-of-concept driver, bench-testing tool and protocol documentation for the Sequel Twiist pump. Bench hardware only.
-site_url: https://applehat.github.io/TwiistOff/
-repo_url: https://github.com/applehat/TwiistOff
-repo_name: applehat/TwiistOff
+site_url: https://infusionset.github.io/TwiistOff/
+repo_url: https://github.com/InfusionSet/TwiistOff
+repo_name: InfusionSet/TwiistOff
 edit_uri: ""
 docs_dir: docs
 copyright: AGPL-3.0. Not a medical device. Bench hardware only — never on a person.

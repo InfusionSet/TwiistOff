@@ -6,7 +6,7 @@
 ## State
 
 **Pass 1 written; never run on a phone or against a pump.** Loop's driver is **TwiistKit**
-([applehat/TwiistKit](https://github.com/applehat/TwiistKit), MIT licence), an iOS pump kit that Loop
+([InfusionSet/TwiistKit](https://github.com/InfusionSet/TwiistKit), MIT licence), an iOS pump kit that Loop
 loads like any of its device plugins.
 
 It is built to run for bench debugging once you supply your own pump's key (LTSS), the same way
@@ -97,7 +97,7 @@ xcodegen generate          # TwiistKit.xcodeproj
 
 ## Links
 
-- Pump kit: [applehat/TwiistKit](https://github.com/applehat/TwiistKit) (its `STATUS.md` has the full list)
+- Pump kit: [InfusionSet/TwiistKit](https://github.com/InfusionSet/TwiistKit) (its `STATUS.md` has the full list)
 - Loop: no change to Loop itself; the integration point is a LoopWorkspace with TwiistKit added (see
   [Building it](#building-it)), not published yet
 - Reference: [What a driver needs](../driver/index.md) · [Status](../status.md)

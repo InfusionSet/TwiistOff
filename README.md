@@ -60,18 +60,18 @@ written down and tested, that others can build pump drivers for open-source auto
 
 Legend: ✅ exercised live on an off-body saline bench (one pump unit) · 🧪 shape known, not yet accepted
 on the bench · ⛔ not solved. **Full detail, every TBD and the app's known gaps:
-[the status page](https://applehat.github.io/TwiistOff/status/).**
+[the status page](https://infusionset.github.io/TwiistOff/status/).**
 
 ## What it does
 
-- Scans, connects and bonds with the label PIN; arms the AES-CCM session with your pump's key → [pairing and setup](https://applehat.github.io/TwiistOff/using/pairing-and-setup/)
-- Decodes the status stream into a live model with a "can deliver / is delivering" readiness check → [status fields](https://applehat.github.io/TwiistOff/driver/status-fields/), [state model](https://applehat.github.io/TwiistOff/driver/state-model/)
-- Delivers on a bench: basal, bolus with STOP, absolute temp basal, fill and prime (cannula fill is built but not yet bench-tested) → [delivery](https://applehat.github.io/TwiistOff/driver/delivery/)
-- Sends each therapy command exactly once and matches replies by sequence number; never resends blindly → [crypto and transport](https://applehat.github.io/TwiistOff/driver/crypto-and-transport/)
-- Detects a pump reboot, re-arms on the same link and resumes on the same cassette → [setup and recovery](https://applehat.github.io/TwiistOff/driver/setup-and-recovery/)
-- Shows every alarm, alert and notice with its Twiist code and title (e.g. `106-9411 Cassette Not Attached`) → [alarms, alerts and NACKs](https://applehat.github.io/TwiistOff/driver/alarms-and-nacks/)
-- Reads the pump's own log (boluses with delivered amounts, alarms, settings) → [history and log records](https://applehat.github.io/TwiistOff/driver/history-log-records/)
-- Exposes everything over a loopback REST bridge in debug builds, for scripts and agents → [REST API](https://applehat.github.io/TwiistOff/using/rest-api/)
+- Scans, connects and bonds with the label PIN; arms the AES-CCM session with your pump's key → [pairing and setup](https://infusionset.github.io/TwiistOff/using/pairing-and-setup/)
+- Decodes the status stream into a live model with a "can deliver / is delivering" readiness check → [status fields](https://infusionset.github.io/TwiistOff/driver/status-fields/), [state model](https://infusionset.github.io/TwiistOff/driver/state-model/)
+- Delivers on a bench: basal, bolus with STOP, absolute temp basal, fill and prime (cannula fill is built but not yet bench-tested) → [delivery](https://infusionset.github.io/TwiistOff/driver/delivery/)
+- Sends each therapy command exactly once and matches replies by sequence number; never resends blindly → [crypto and transport](https://infusionset.github.io/TwiistOff/driver/crypto-and-transport/)
+- Detects a pump reboot, re-arms on the same link and resumes on the same cassette → [setup and recovery](https://infusionset.github.io/TwiistOff/driver/setup-and-recovery/)
+- Shows every alarm, alert and notice with its Twiist code and title (e.g. `106-9411 Cassette Not Attached`) → [alarms, alerts and NACKs](https://infusionset.github.io/TwiistOff/driver/alarms-and-nacks/)
+- Reads the pump's own log (boluses with delivered amounts, alarms, settings) → [history and log records](https://infusionset.github.io/TwiistOff/driver/history-log-records/)
+- Exposes everything over a loopback REST bridge in debug builds, for scripts and agents → [REST API](https://infusionset.github.io/TwiistOff/using/rest-api/)
 
 ## What it does not do
 
@@ -82,14 +82,14 @@ on the bench · ⛔ not solved. **Full detail, every TBD and the app's known gap
 
 ## Documentation
 
-**Docs site: <https://applehat.github.io/TwiistOff/>**
+**Docs site: <https://infusionset.github.io/TwiistOff/>**
 
-- [Using TwiistOff](https://applehat.github.io/TwiistOff/using/build-and-install/) — build and
+- [Using TwiistOff](https://infusionset.github.io/TwiistOff/using/build-and-install/) — build and
   install, pairing, bench testing, the REST API, troubleshooting.
-- [What a driver needs](https://applehat.github.io/TwiistOff/driver/) — the protocol reference: what any
+- [What a driver needs](https://infusionset.github.io/TwiistOff/driver/) — the protocol reference: what any
   looping driver needs from the pump (BLE and session, crypto, status fields, alarms, setup and recovery,
   delivery, the pump log, every command).
-- [Real looping drivers](https://applehat.github.io/TwiistOff/drivers/) — where the AndroidAPS and Loop drivers
+- [Real looping drivers](https://infusionset.github.io/TwiistOff/drivers/) — where the AndroidAPS and Loop drivers
   stand, and Trio's plan. None is ready to loop; what everyone else is missing is a way to get a pump's
   key, not the drivers.
 - The same pages are in this repository's [`docs/`](docs/index.md) folder if you'd rather read them on GitHub.
