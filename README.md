@@ -6,10 +6,11 @@
 
 <p align="center"><em>A proof-of-concept driver and bench-testing tool for the Sequel Twiist insulin pump. For test hardware only. Never for use on a person.</em></p>
 
-> **Where things stand (2 Dec 2026):** If you already have your pump's key, TwiistOff can do the everyday
+> **Where things stand (3 Dec 2026):** If you already have your pump's key, TwiistOff can do the everyday
 > work of a simple pump driver on a saline bench: pair, fill and prime, run basal, give and stop boluses,
 > set temp basals, change settings, ride out a pulled cassette or a blocked line, and read back the pump's
-> own log. All of it is now written up on the docs site for anyone building a driver. The big missing
+> own log. All of it is written up on the docs site as what a driver needs, and real drivers for
+> AndroidAPS and Loop are under way, with Trio to follow (none is ready to loop yet). The big missing
 > piece hasn't moved: there's still no way to get that key except through the official app's
 > registration, and extended boluses and a one-button setup for a brand-new pump aren't done yet.
 
@@ -85,8 +86,12 @@ on the bench · ⛔ not solved. **Full detail, every TBD and the app's known gap
 
 - [Using TwiistOff](https://applehat.github.io/TwiistOff/using/build-and-install/) — build and
   install, pairing, bench testing, the REST API, troubleshooting.
-- [Writing a driver](https://applehat.github.io/TwiistOff/driver/) — the protocol reference: BLE
-  and session, crypto, status fields, alarms, setup and recovery, delivery, the pump log, every command.
+- [What a driver needs](https://applehat.github.io/TwiistOff/driver/) — the protocol reference: what any
+  looping driver needs from the pump (BLE and session, crypto, status fields, alarms, setup and recovery,
+  delivery, the pump log, every command).
+- [Real looping drivers](https://applehat.github.io/TwiistOff/drivers/) — where the AndroidAPS and Loop drivers
+  stand, and Trio's plan. None is ready to loop; what everyone else is missing is a way to get a pump's
+  key, not the drivers.
 - The same pages are in this repository's [`docs/`](docs/index.md) folder if you'd rather read them on GitHub.
 - Changes: [CHANGELOG.md](CHANGELOG.md) · Secrets hygiene: [SECURITY.md](SECURITY.md)
 

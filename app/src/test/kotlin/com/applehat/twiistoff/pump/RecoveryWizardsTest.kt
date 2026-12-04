@@ -168,4 +168,26 @@ class RecoveryWizardsTest {
         assertEquals(Kind.CHANGE_MODE, suggest(state(pumpState = 0x0433)))
         assertFalse(suggest(state(basal = 200)) != null)
     }
+
+    @Test
+    fun `a sent alarm reset is not offered again while the pump restarts`() {
+        // The pump keeps the alarm and byte 90 = 1 until it has restarted: no second reset button.
+        val sent = RecoveryChoices(wizard = "ALARM", alarmResetSent = true, resetCountAtStart = 50)
+        for (p in listOf(CommandPath.AWAITING_REBOOT, CommandPath.REBOOTED, CommandPath.REARMING, CommandPath.UNPROVEN_AFTER_REARM)) {
+            val steps = plan(Kind.ALARM, state(pumpState = 0x0433, alarm = 1 shl 6, resettable = true, path = p), sent)
+            val reset = steps.first { it.title.startsWith("Reset the alarm") }
+            assertTrue("$p: ${reset.actions}", Act.ALARM_RESET !in reset.actions)
+            assertEquals(StepState.WAIT, reset.state)
+        }
+        val mode = plan(Kind.CHANGE_MODE, state(pumpState = 0x0433 or 0x0400, alarm = 1 shl 6, resettable = true, path = CommandPath.AWAITING_REBOOT))
+        assertTrue(mode.none { Act.ALARM_RESET in it.actions })
+    }
+
+    @Test
+    fun `an unanswered command shows the re-arm step waiting`() {
+        val steps = plan(Kind.REARM, state(path = CommandPath.UNANSWERED))
+        val step = steps.first { it.title == "Re-arm on the same link" }
+        assertEquals(StepState.WAIT, step.state)
+        assertTrue(step.text, step.text.contains("unanswered"))
+    }
 }

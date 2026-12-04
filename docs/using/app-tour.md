@@ -26,6 +26,18 @@
 | **History** | The pump's own event log, decoded into readable rows and cached locally. |
 | **Advanced / Bench** (behind a confirmation) | **Pump tools** (opens first): session details as `GET /pump/state` shows them (command path, last restart, therapy number, RIS version, byte 90 and 91, `resetCount`), **Re-arm with the stored key**, **Alarm reset**, **Silence alarms**, clear an alert or notice by mask, the battery-change and cassette-change commands on their own, a therapy command with an explicit therapy number, and the observation log. Then the raw command panel, GATT explorer (bonding controls, subscribe, read/write), provisioning blob review/write/readback, session log and REST bridge info. |
 
+**Activity line.** Under the bottom buttons on every screen: the pump command(s) running right now
+(`startBasal 0x8100: sent, waiting for the pump`), then the result for a few seconds (accepted, refused:
+why, no answer, not sent: why), then `No command running · last: …`. Commands sent over REST show there
+too, and so do arms and same-link re-arms. Tap it for the recent commands with their times and results.
+
+**Failure alert.** When a command fails the app says why, in plain words, on whatever page is open: a
+refusal by the pump shows the pump's own message with its code (`Pump rejected the command. (5101)`) and
+what the code means (for example "not allowed in the pump's current state"); no answer says the command
+may or may not have run and was not resent; a command the app held back says which condition held it
+and what to do; and when the pump keeps not answering after the automatic re-arm, it says to press
+**Reconnect**. **OK** closes it. `GET /pump/activity` returns the same.
+
 **Banners.** Above every screen: the automatic reconnect while it runs (its stage and try) and a
 **Reconnect failed** banner with a **Reconnect** button when it gives up; **Automatic reconnect turned
 itself off** (with the reason, **Turn back on** and **Keep off**) when the pump no longer matched this

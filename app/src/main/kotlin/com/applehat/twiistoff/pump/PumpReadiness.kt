@@ -19,23 +19,38 @@ enum class CommandPath(val blocksTherapy: Boolean, val label: String) {
     /** A command was answered on this session. */
     PROVEN(false, "proven (a command was answered)"),
 
+    /**
+     * A command went unanswered: the path is not proven any more, whatever answered before. The app
+     * re-arms on the same link once by itself ([RearmGuard]); therapy is held meanwhile.
+     */
+    UNANSWERED(true, "a command went unanswered - re-arming on the same link"),
+
+    /** `alarmReset` was accepted (or its answer was lost): the pump is restarting; held until it has. */
+    AWAITING_REBOOT(true, "alarm reset sent - waiting for the pump to restart"),
+
     /** A pump reboot was seen on the status stream; the old session no longer answers commands. */
-    REBOOTED(true, "pump rebooted - commands unanswered until re-armed"),
+    REBOOTED(true, "pump restarted - commands unanswered until re-armed"),
 
     /** Automatic same-link re-arm in progress. */
-    REARMING(true, "re-arming after a pump reboot"),
+    REARMING(true, "re-arming on the same link"),
 
-    /** Re-armed after a reboot; therapy commands held until a read-only command is answered. */
-    UNPROVEN_AFTER_REARM(true, "re-armed after a reboot; waiting for a read-only command to be answered"),
+    /** Re-armed; therapy commands held until a read-only command is answered. */
+    UNPROVEN_AFTER_REARM(true, "re-armed; waiting for a read-only command to be answered"),
 
-    /** Automatic re-arm failed; POST /pump/arm (empty body = stored LTSS) or reconnect. */
-    REARM_FAILED(true, "re-arm after a pump reboot FAILED - POST /pump/arm or reconnect");
+    /** Automatic re-arm failed or commands still go unanswered: Reconnect, the Re-arm wizard, or POST /pump/arm. */
+    REARM_FAILED(true, "re-arm FAILED: the pump does not answer commands - Reconnect, or re-arm with the stored key");
 
     /** True for the states entered because of a pump reboot. */
-    val afterReboot: Boolean get() = this == REBOOTED || this == REARMING || this == UNPROVEN_AFTER_REARM || this == REARM_FAILED
+    val afterReboot: Boolean
+        get() = this == AWAITING_REBOOT || this == REBOOTED || this == REARMING || this == UNPROVEN_AFTER_REARM || this == REARM_FAILED
+
+    /** True while an automatic re-arm is pending or running (a further re-key trigger is part of it). */
+    val rearmUnderway: Boolean
+        get() = this == UNANSWERED || this == REBOOTED || this == REARMING || this == UNPROVEN_AFTER_REARM
 
     /** The state after a command on this session was answered (response or NACK). */
-    fun onAnswered(): CommandPath = if (this == UNKNOWN || this == UNPROVEN_AFTER_REARM) PROVEN else this
+    fun onAnswered(): CommandPath =
+        if (this == UNKNOWN || this == UNPROVEN_AFTER_REARM || this == UNANSWERED) PROVEN else this
 }
 
 /**

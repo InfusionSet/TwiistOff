@@ -41,6 +41,17 @@ internal class SessionMaterial {
     /** LTSS (hex) of the armed session. */
     var armedLtss: String = ""
 
+    /**
+     * Follow the therapy-number chain from a command reply ([TherapyNumberChain.nextFromReply]): a NACK
+     * or the reply to a therapy-prefixed command moves [chainToken]; a Simple command's reply leaves it.
+     */
+    fun onReply(therapyPrefixed: Boolean, replyOpcode: Int, payload: ByteArray) {
+        TherapyNumberChain.nextFromReply(therapyPrefixed, replyOpcode, payload)?.let { next ->
+            chainToken = next
+            chainStarted = true
+        }
+    }
+
     /** Clear every field. After this the object is indistinguishable from a freshly constructed one. */
     fun clear() {
         channel = null

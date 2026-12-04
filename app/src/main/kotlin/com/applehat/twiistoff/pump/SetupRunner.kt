@@ -152,7 +152,7 @@ class SetupRunner(
         return if (connected) {
             ok(source, "connect", "connected to $target${ble.status.value.name?.let { " ($it)" } ?: ""}")
         } else {
-            fail(source, "connect", "connect failed: ${ble.status.value.lastError ?: "link not established"}; re-open the pump advertising window")
+            fail(source, "connect", "connect failed: ${ble.status.value.lastError ?: "link not established"}; check the pump is in range and not connected to another phone, then reconnect")
         }
     }
 
@@ -195,7 +195,7 @@ class SetupRunner(
         if (!g.allowed) return fail(source, "arm", blocked(g))
         if (g.alreadyDone) return ok(source, "arm", "already armed")
         prefs.ltss = ltss
-        val state = link.arm(ltss)
+        val state = link.arm(ltss, trigger = if (source == AUTO) RearmGuard.Trigger.RECONNECT else RearmGuard.Trigger.MANUAL)
         return if (state.armed) {
             progress.resetAfterArm("armed")
             progress.record(source, "arm", "armed startSeq=${state.startSeq}")
@@ -609,7 +609,8 @@ class SetupRunner(
     /** stopBasal 0x8103 (therapy number only). A stop: only "not armed" refuses it. */
     suspend fun stopBasal(source: String): Result<String> {
         val o = link.sendTherapy(STOP_BASAL_OPCODE, ByteArray(0))
-        return outcome(source, "stop-basal", o, "stopBasal accepted (0x8103); confirm the basal rate 0 in the next status") {
+        return outcome(source, "stop-basal", o, "stopBasal accepted (0x8103): it also ends a running temp basal, and stops a running bolus " +
+            "(the pump raises 409-0003 Interrupted Bolus); confirm the basal rate 0 in the next status") {
             it.copy(basalStartSent = false, recovery = it.recovery.copy(basalStopped = true))
         }
     }
@@ -702,16 +703,15 @@ class SetupRunner(
         val ltss = prefs.ltss
         if (!PairingFlow.ltssHexValid(ltss)) return fail(source, "rearm", "no valid key (LTSS) stored - use the New phone wizard to enter it")
         if (ble.status.value.state != LinkState.CONNECTED) return fail(source, "rearm", "not connected - reconnect first")
-        val st = link.arm(ltss, afterReboot = link.state.value.commandPath.afterReboot)
-        if (!st.armed) return fail(source, "rearm", "re-arm failed: ${st.error}")
-        progress.resetAfterArm("re-armed")
-        val probe = link.state.value.latestTherapyEvent?.let { link.readEvent(it) }
-        val proof = when {
-            probe == null -> "no log id yet to prove the path"
-            probe.isSuccess -> "a read-only log read was answered (command path ${link.state.value.commandPath.name})"
-            else -> "the read-only log read failed: ${probe.exceptionOrNull()?.message}"
-        }
-        return ok(source, "rearm", "re-armed on the existing link (startSeq ${st.startSeq}); $proof")
+        // Single-flight: an automatic re-arm under way is waited for, not doubled. Then one read-only command
+        // must be answered; if it is not, the app re-arms once more by itself and reports.
+        val trigger = if (source == AUTO) RearmGuard.Trigger.RECONNECT else RearmGuard.Trigger.MANUAL
+        val r = link.rearmAndProve(ltss, trigger)
+        if (link.state.value.armed) progress.resetAfterArm("re-armed")
+        return r.fold(
+            onSuccess = { ok(source, "rearm", it) },
+            onFailure = { fail(source, "rearm", it.message ?: "re-arm failed") },
+        )
     }
 
     /**
@@ -721,7 +721,10 @@ class SetupRunner(
      */
     suspend fun calculatorBolus(ue2: Int, bgE2: Int, carbsGrams: Int, source: String): Result<String> {
         val max = settings.current().maxBolusUe2
-        if (ue2 !in 1..max) return fail(source, "calculator-bolus", "amount must be 0.01-%.2f U (the max bolus)".format(max / 100.0))
+        com.applehat.twiistoff.protocol.BolusPayload.amountProblem(ue2, max)?.let {
+            return fail(source, "calculator-bolus", "$it; a bolus must be %.2f-%.2f U".format(
+                com.applehat.twiistoff.protocol.BolusPayload.MIN_BOLUS_UE2 / 100.0, max / 100.0))
+        }
         if (bgE2 !in 0..60000) return fail(source, "calculator-bolus", "BG must be 0-600 mg/dL")
         if (carbsGrams !in 0..300) return fail(source, "calculator-bolus", "carbs must be 0-300 g")
         conditions().refusal(PumpConditions.CommandClass.BOLUS)?.let { return fail(source, "calculator-bolus", it) }
@@ -840,6 +843,8 @@ class SetupRunner(
                 bonded = address?.let { ble.bond.bondedOrUnknown(it) },
                 pairingRequested = ble.bond.request.value != null,
                 offReason = prefs.autoReconnectOffReason,
+                pathHeld = link.state.value.commandPath.blocksTherapy,
+                pathProven = link.state.value.commandPath == CommandPath.PROVEN,
             )
         }
 
@@ -864,6 +869,12 @@ class SetupRunner(
         override fun acknowledgeRegistration(): Result<String> = this@SetupRunner.acknowledgeRegistration(AUTO, alreadyRegistered = true)
 
         override suspend fun arm(): Result<String> = this@SetupRunner.arm(null, AUTO)
+
+        override suspend fun rearm(): Result<String> = this@SetupRunner.rearm(AUTO)
+
+        override suspend fun provePath(): Result<String> = link.provePath().also { r ->
+            progress.record(AUTO, "reconnect", r.fold({ it }, { "command path not proven: ${it.message}" }))
+        }
 
         override suspend fun awaitStatus(timeoutMs: Long): Boolean {
             val deadline = System.currentTimeMillis() + timeoutMs
@@ -912,6 +923,9 @@ class SetupRunner(
 
     private fun fail(source: String, action: String, message: String): Result<String> {
         progress.record(source, action, message)
+        // Every failure says why, on the phone too (REST-driven ones included). The automatic reconnect has
+        // its own banner, so its intermediate failures do not pop up.
+        if (source != AUTO) link.activity.actionFailed(action, message)
         return Result.failure(IllegalStateException(message))
     }
 

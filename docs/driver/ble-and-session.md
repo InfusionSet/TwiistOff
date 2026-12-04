@@ -10,10 +10,13 @@
 - Complete local name = the pump's serial (shape: eight digits + a letter, e.g. `00000000M`).
 - Manufacturer company ID **`0x026B`** plus a short status payload.
 - Advertising address is a rotating **RPA**. Lock by name / company ID, not by address.
-- The pump does **not** advertise continuously. On this unit it advertises after a successful
-  button hold (about 5 seconds until the Ready Beep, cassette off for pairing) or after a link
-  drop. Bursts last tens of seconds. A peer that wants to stay connected must keep the link
-  alive; after a drop the user has to press the button again.
+- The pump does **not** advertise while it is connected. On this unit it advertises after a successful
+  button hold (about 5 seconds until the Ready Beep, cassette off for pairing), during alarms, and after
+  a link drop; after a clean disconnect from the phone it was seen by every scan for 33 minutes.
+- **A bonded phone reconnects with no scan and no button press:** connect straight to the bonded
+  address (§2.2). Measured on the bench: after a 5-minute link loss with no scan, the link came up in
+  under half a second and the pump was armed and ready in about 8 seconds; after a 33-minute loss and
+  after an app restart, likewise. Keep the link up while you can, and reconnect to the bond when it drops.
 
 ### Link
 
@@ -165,12 +168,26 @@ re-key. TwiistOff treats a notification there as a re-key only when **all** of t
 - the notification carries the full 20 bytes;
 - its 20 bytes differ from the session material the last arm read.
 
+**Re-arm once per restart.** Re-arming several times for one restart can itself leave a session that
+answers no command while status keeps decrypting, so a driver must re-arm **once** per restart and then
+prove the path. Single-flight: a second restart signal (the re-key notification and the status restart
+are two signals of the same restart), a manual arm or a reconnect while a re-arm runs is not a second
+arm. Status that still decrypts says nothing about commands.
+
+**A command left unanswered means the path is not proven**, whatever answered before it: hold therapy
+and re-arm once more on the same link. If commands still go unanswered after that one extra re-arm,
+stop re-arming and tell the user; a reconnect or a manual re-arm starts afresh.
+
 **TwiistOff:** on a re-key notification, or on a status `seq` restart / `resetCount` change (fed before
-the restarted status is published), it holds therapy commands, re-arms automatically on the same link
-with the stored LTSS, reads the `e5332001` version block again, sends one read-only log read, and
-refuses therapy commands until that read is answered (`commandPath` `REBOOTED → REARMING →
-UNPROVEN_AFTER_REARM → PROVEN`). When the automatic re-arm fails, **Re-arm with the stored key** (Pump
-tools, the Pump restarted wizard) or `POST /pump/rearm` re-arms on the existing link by hand.
+the restarted status is published), it holds therapy commands, re-arms **once** on the same link with
+the stored LTSS, reads the `e5332001` version block again, sends one read-only log read, and refuses
+therapy commands until that read is answered (`commandPath` `REBOOTED → REARMING →
+UNPROVEN_AFTER_REARM → PROVEN`). Further restart signals for the same restart (same `resetCount`) are
+dropped and logged (`GET /pump/observed`). Any command left unanswered moves the path to `UNANSWERED`
+and triggers one extra re-arm; when that does not bring answers back the path is `REARM_FAILED` and
+the app says so. **Reconnect**, **Re-arm with the stored key** (Pump tools, the Pump restarted wizard) or
+`POST /pump/rearm` then re-arm on the existing link by hand; each waits for an automatic re-arm that is
+still running instead of starting a second one.
 
 ### 2.2 Reconnecting after the app restarts
 
@@ -192,9 +209,9 @@ bring the session back without the user, as pure link set-up:
 Measured 2026-12-03 on Android 11, with basal running at 2.00 U/h: after an app update (`adb install
 -r`) and after a force-stop, the relaunched app connected to the bonded address, armed and read
 `CAN DELIVER; delivering basal 2.00 U/h` within about 10 s of starting, and verify answered `01`. The
-first connect after the process starts recycles the inherited link (§2) on the way. If the pump has
-stopped advertising after a longer gap (§1), the connect fails until its advertising window is opened
-again.
+first connect after the process starts recycles the inherited link (§2) on the way. Measured since: after a
+5-minute link loss with no scan in between, the direct connect to the bonded address came up in 0.44 s
+and the pump was armed and ready in 8.1 s; after a 33-minute loss, in about 10 s.
 
 **TwiistOff:** `AutoReconnect` (`pump/AutoReconnect.kt`) runs these steps through `SetupRunner` at app
 start-up when a pump is remembered and a key is stored, and on demand (**Reconnect** on Connect,

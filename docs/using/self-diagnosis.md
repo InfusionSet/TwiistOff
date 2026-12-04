@@ -179,7 +179,7 @@ idle, armed bench pump** (example values; yours vary):
 | `battery` | `91` | percent |
 | `closedLoopEnabled` | `false` | **must be false on the bench** — never command a loop-enabled pump. (Status byte 44 = 0 means the loop is on; the pump then doses by itself, even with no CGM.) |
 | `tempBasalActive` | `false` | no temp basal running |
-| `token` (/pump/state) | `0x615c` | **current therapy number**, from `pumpStatus[12:13]` — the prefix for token commands. After an **accepted** setup/therapy command the response tail is the valid next number; a **bolus** response ends with the bolus id (next number = bytes 2–3); after a **NACK** use NACK bytes 4–5 (every refusal rotates it). TwiistOff tracks all three. |
+| `token` (/pump/state) | `0x615c` | **current therapy number**, from `pumpStatus[12:13]` — the prefix for token commands. After an **accepted** setup/therapy command the response tail is the valid next number; a **bolus** response ends with the bolus id (next number = bytes 2–3); after a **NACK** use NACK bytes 4–5 (every refusal rotates it). TwiistOff tracks all three; a Simple command's reply (e.g. a log read) never moves it. |
 | `commandPath` (/pump/state) | `PROVEN` | the command path answered since the last arm/reboot; anything else holds therapy commands |
 | `timeOffsetMinutes` / `pumpTimeUtc` | `-360` / `2026-…Z` | pump clock + local offset, decoded |
 | `error` | `null` | no decode/transport error |
@@ -223,7 +223,7 @@ curl -s -X POST http://127.0.0.1:8090/disconnect     # expect state → DISCONNE
 ```
 
 Never leave a session armed and unattended. If a step taught you something new about the pump, record
-it in [How to write a driver](../driver/index.md) and fix any table above that was wrong.
+it in [What a driver needs](../driver/index.md) and fix any table above that was wrong.
 
 ---
 

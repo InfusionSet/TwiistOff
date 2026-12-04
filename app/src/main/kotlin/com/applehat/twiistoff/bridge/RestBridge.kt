@@ -81,6 +81,8 @@ import java.net.URLDecoder
  *   POST /pump/observed/clear         reset the observation rings and counters (no pump I/O)
  *   GET  /pump/state                  armed, salt, counters, last payload, pump clock
  *   GET  /pump/ready                  readiness: canDeliver (0x0040, no alarm, path ok) vs isDelivering (basal > 0)
+ *   GET  /pump/activity               the activity line: commands running now, the recent ones and their
+ *                                     results, and the current failure alert (the same tracker the app shows)
  *   POST /pump/arm[?respond=false]    body = LTSS hex, or empty = the stored LTSS; (re-)establishes the session
  *                                     on the existing link (requires MTU 247)
  *   POST /pump/command?opcode=&payload=       sealed Simple/raw command (no prefix)
@@ -622,6 +624,7 @@ class RestBridge(
                             .put("token", s.token)
                     }))
             }
+            method == "GET" && path == "/pump/activity" -> activityJson()
             method == "GET" && path == "/pump/ready" -> {
                 val r = link.readinessDetail()
                 JSONObject()
@@ -1081,8 +1084,9 @@ class RestBridge(
                 therapyOutcomeJson(link.alarmReset())
                     .put(
                         "note",
-                        "when accepted the pump reboots; expect commandPath REBOOTED -> REARMING -> " +
-                            "UNPROVEN_AFTER_REARM -> PROVEN, then re-check GET /pump/ready (basal is not resumed)",
+                        "when accepted the pump reboots; expect commandPath AWAITING_REBOOT -> REBOOTED -> REARMING -> " +
+                            "UNPROVEN_AFTER_REARM -> PROVEN (one re-arm), then re-check GET /pump/ready (basal is not " +
+                            "resumed). A second alarm reset is refused until the restart is seen.",
                     )
             }
             method == "POST" && path == "/pump/stop-cannula-fill" -> {
@@ -1228,7 +1232,7 @@ class RestBridge(
                 "POST /pump/clear-alert?mask=", "POST /pump/clear-notice?mask=", "POST /pump/rearm",
                 "POST /pump/calculator-bolus?units=&bg=&carbs=",
                 // pump protocol
-                "GET /pump/state", "GET /pump/ready", "POST /pump/arm[?respond=]  (empty body = stored LTSS)",
+                "GET /pump/state", "GET /pump/ready", "GET /pump/activity", "POST /pump/arm[?respond=]  (empty body = stored LTSS)",
                 "POST /pump/command?opcode=&payload=",
                 "POST /pump/command-token?opcode=&value=[&therapyNumber=]",
                 "POST /pump/alarm-reset",
@@ -1896,11 +1900,43 @@ class RestBridge(
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02X".format(it) }
 
+    /** `GET /pump/activity`: what the activity line and the failure alert show. */
+    private fun activityJson(): JSONObject {
+        val a = link.activity.snapshot()
+        fun entry(e: com.applehat.twiistoff.pump.CommandActivity.Entry) = JSONObject()
+            .put("id", e.id)
+            .put("name", e.name)
+            .put("opcode", e.opcode?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
+            .put("result", e.result.name)
+            .put("detail", e.detail)
+            .put("text", e.text)
+            .put("startedAtMs", e.startedAtMs)
+            .put("finishedAtMs", e.finishedAtMs ?: JSONObject.NULL)
+        return JSONObject()
+            .put("line", link.activity.line())
+            .put("running", JSONArray(a.running.map { entry(it) }))
+            .put("last", a.last?.let { entry(it) } ?: JSONObject.NULL)
+            .put("recent", JSONArray(a.recent.map { entry(it) }))
+            .put("alert", a.alert?.let { al ->
+                JSONObject()
+                    .put("id", al.id)
+                    .put("kind", al.kind.name)
+                    .put("title", al.title)
+                    .put("plain", al.plain)
+                    .put("pumpMessage", al.pumpMessage ?: JSONObject.NULL)
+                    .put("technical", al.technical)
+                    .put("action", al.action ?: JSONObject.NULL)
+                    .put("atMs", al.atMs)
+            } ?: JSONObject.NULL)
+            .put("commandPath", link.state.value.commandPath.name)
+            .put("commandPathDetail", link.state.value.commandPath.label)
+    }
+
     companion object {
         private const val TAG = "RestBridge"
 
         /** How long `POST /setup/reconnect?wait=true` waits for the attempt to end. */
-        private const val RECONNECT_WAIT_MS = 75_000L
+        private const val RECONNECT_WAIT_MS = 120_000L
     }
 }
 

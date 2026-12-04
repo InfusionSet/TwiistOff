@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -46,7 +47,9 @@ import com.applehat.twiistoff.ui.ExportActions
 import com.applehat.twiistoff.ui.HistoryScreen
 import com.applehat.twiistoff.ui.PatternEditorScreen
 import com.applehat.twiistoff.ui.SettingsScreen
+import com.applehat.twiistoff.ui.components.ActivityLine
 import com.applehat.twiistoff.ui.components.BannerStack
+import com.applehat.twiistoff.ui.components.FailureAlert
 import com.applehat.twiistoff.ui.components.BenchStrip
 import com.applehat.twiistoff.ui.pages.AdjustScreen
 import com.applehat.twiistoff.ui.pages.BenchScreen
@@ -62,8 +65,9 @@ import com.applehat.twiistoff.ui.pages.SetUpScreen
  * target-string scheme: typed routes, a real back stack, bottom-nav tabs that preserve and restore
  * their state, and detail/wizard screens pushed with a back arrow.
  *
- * The persistent BENCH-ONLY strip and the cross-screen [BannerStack] (where the sacred stops live) are
- * rendered once here, so they appear on every screen.
+ * The persistent BENCH-ONLY strip, the cross-screen [BannerStack] (where the sacred stops live), the
+ * command [ActivityLine] under the bottom buttons and the [FailureAlert] are rendered once here, so they
+ * appear on every screen.
  */
 @Composable
 fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
@@ -103,24 +107,31 @@ fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
             }
         },
         bottomBar = {
-            NavigationBar {
-                Routes.BOTTOM_TABS.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentRoute == tab.route,
-                        onClick = {
-                            navController.navigate(tab.route) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
-                        },
-                        icon = { Text(tab.glyph, fontWeight = FontWeight.Bold) },
-                        label = { Text(tab.label) },
-                    )
+            Column(Modifier.fillMaxWidth()) {
+                // The activity line below takes the system navigation-bar inset instead of the bar.
+                NavigationBar(windowInsets = WindowInsets(0, 0, 0, 0)) {
+                    Routes.BOTTOM_TABS.forEach { tab ->
+                        NavigationBarItem(
+                            selected = currentRoute == tab.route,
+                            onClick = {
+                                navController.navigate(tab.route) {
+                                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            },
+                            icon = { Text(tab.glyph, fontWeight = FontWeight.Bold) },
+                            label = { Text(tab.label) },
+                        )
+                    }
                 }
+                // What is being sent to the pump right now (UI and REST alike), then the last result.
+                ActivityLine(vm)
             }
         },
     ) { pad ->
+        // Why the last command failed, in plain words, on whatever page is open.
+        FailureAlert(vm)
         Column(Modifier.padding(pad).fillMaxSize()) {
             // Sacred stops / alarms, reachable from every screen.
             Box(Modifier.padding(horizontal = 12.dp)) { BannerStack(vm) { route -> navController.navigate(route) } }

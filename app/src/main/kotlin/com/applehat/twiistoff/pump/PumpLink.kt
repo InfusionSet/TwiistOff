@@ -261,7 +261,18 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     var autoRearmOnReboot: Boolean = true
 
     private val rebootDetector = RebootDetector()
-    private val rearmInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Single-flight bookkeeping for every arm on this link (automatic, manual, reconnect). */
+    private val rearmGuard = RearmGuard()
+
+    /** `alarmReset` once per alarm: a second one only lands in the restart window. */
+    private val alarmResetGuard = AlarmResetGuard()
+
+    /**
+     * What is being sent right now, what the last command did, and the last failure in plain words. Feeds
+     * the activity line under the bottom buttons, the failure alert and `GET /pump/activity`.
+     */
+    val activity = CommandActivity()
 
     /** True while [arm] runs: an `e5332023` notification then belongs to our own handshake. */
     @Volatile
@@ -320,7 +331,38 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
      * therapy token or salt from an earlier session (see [SessionMaterial] for the live failure this
      * prevents - a previous session reported as fresh after an app reinstall).
      */
-    suspend fun arm(ltssHex: String, afterReboot: Boolean = false): State {
+    suspend fun arm(
+        ltssHex: String,
+        afterReboot: Boolean = false,
+        trigger: RearmGuard.Trigger = RearmGuard.Trigger.MANUAL,
+    ): State {
+        // Single-flight: never a second arm while one runs (stacked arms after one restart left a session
+        // that answered nothing on the bench).
+        when (val d = rearmGuard.request(trigger, _state.value.resetCount)) {
+            is RearmGuard.Decision.Drop -> {
+                observer.marker("arm (${trigger.label}) not started: ${d.reason}")
+                activity.note("arm", null, CommandActivity.Result.NOT_SENT, "not started: ${d.reason}")
+                return _state.value.copy(armed = false, error = "arm not started: ${d.reason}")
+            }
+            is RearmGuard.Decision.GiveUp -> return _state.value.copy(armed = false, error = d.reason)
+            RearmGuard.Decision.Run -> Unit
+        }
+        val act = activity.begin("arm", null, trigger.label)
+        try {
+            val st = armOnce(ltssHex, afterReboot)
+            activity.end(
+                act,
+                if (st.armed) CommandActivity.Result.DONE else CommandActivity.Result.FAILED,
+                if (st.armed) "armed (startSeq ${st.startSeq})" else (st.error ?: "arm failed"),
+            )
+            return st
+        } finally {
+            rearmGuard.finished(_state.value.resetCount)
+        }
+    }
+
+    /** One arm, outside the guard (the caller holds it). */
+    private suspend fun armOnce(ltssHex: String, afterReboot: Boolean): State {
         arming = true
         try {
             val st = armInner(ltssHex, afterReboot)
@@ -350,7 +392,9 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         // A re-arm that follows a pump reboot (automatic, or a manual POST /pump/arm while the path is
         // held) must end "unproven" until a read-only command is answered (docs/driver/ble-and-session.md §2).
         val prev = _state.value
-        val rebootContext = afterReboot || prev.commandPath.afterReboot
+        // Any held path (a restart, an unanswered command) ends "unproven" after the arm until a read-only
+        // command is answered.
+        val rebootContext = afterReboot || prev.commandPath.blocksTherapy
         val lastReboot = prev.lastReboot
         reset("arm")
         // Keep therapy held through the handshake window (reset() returned the path to UNKNOWN).
@@ -433,42 +477,191 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         return _state.value
     }
 
-    /** Stored-LTSS re-arm on the existing link after a detected pump reboot; then prove the path read-only. */
-    private suspend fun rearmAfterReboot(reason: String) {
-        if (!rearmInProgress.compareAndSet(false, true)) return
+    /**
+     * Ask [rearmGuard] whether to re-arm for [trigger]. On a drop the reason is logged and nothing changes;
+     * on give-up the path is failed and the operator is told. True = run [runRearm] now.
+     */
+    private fun decideRearm(trigger: RearmGuard.Trigger, resetCount: Int?, reason: String): Boolean =
+        when (val d = rearmGuard.request(trigger, resetCount)) {
+            RearmGuard.Decision.Run -> true
+            is RearmGuard.Decision.Drop -> {
+                Timber.tag("PUMP").i("re-arm trigger dropped (%s: %s): %s", trigger.label, reason, d.reason)
+                observer.marker("re-arm trigger dropped (${trigger.label}: $reason): ${d.reason}")
+                activity.note("re-arm", null, CommandActivity.Result.DONE, "not repeated (${trigger.label}): ${d.reason}")
+                false
+            }
+            is RearmGuard.Decision.GiveUp -> {
+                rearmFailed(d.reason)
+                false
+            }
+        }
+
+    /** No more automatic re-arms: hold the path as failed and tell the operator why. */
+    private fun rearmFailed(why: String) {
+        _state.value = _state.value.copy(commandPath = CommandPath.REARM_FAILED, error = why)
+        Timber.tag("PUMP").w("re-arm FAILED: %s", why)
+        observer.marker("re-arm FAILED: $why")
+        activity.raise(
+            CommandActivity.AlertKind.REARM,
+            "The pump does not answer commands",
+            "The app re-armed on the same link and the pump still does not answer. Press Reconnect (it re-arms " +
+                "and checks the pump answers), or use the Re-arm wizard. Delivery already running on the pump " +
+                "carries on by itself.",
+            why,
+        )
+    }
+
+    /**
+     * Re-arm on the existing link with the key of this session, then prove the path with one read-only
+     * command. Runs only after [decideRearm] said so (single-flight). An arm that fails, or a probe left
+     * unanswered, asks for the one extra re-arm ([RearmGuard.Trigger.UNANSWERED]); after that the guard gives up.
+     */
+    private suspend fun runRearm(trigger: RearmGuard.Trigger, reason: String) {
+        val act = activity.begin("re-arm", null, "${trigger.label}: $reason")
+        var outcome: String
+        var notProven = false
         try {
-            val ltss = session.armedLtss
-            if (ltss.isBlank()) {
-                _state.value = _state.value.copy(commandPath = CommandPath.REARM_FAILED, error = "pump rebooted ($reason); no LTSS held to re-arm")
+            val ltss = session.armedLtss.ifBlank { ble.prefs.ltss }
+            if (!PairingFlow.ltssHexValid(ltss)) {
+                outcome = "no key (LTSS) held to re-arm"
+                activity.end(act, CommandActivity.Result.FAILED, outcome)
+                rearmGuard.finished(_state.value.resetCount)
+                rearmFailed("$reason; $outcome")
                 return
             }
             _state.value = _state.value.copy(commandPath = CommandPath.REARMING)
-            observer.marker("pump reboot ($reason): re-arming on the existing link")
-            var st: State? = null
-            for (attempt in 1..REARM_ATTEMPTS) {
-                // The pump is booting (self-test ~10 s); give it a moment before each handshake.
-                kotlinx.coroutines.delay(REARM_DELAY_MS)
-                if (ble.status.value.state != LinkState.CONNECTED) break
-                st = arm(ltss, afterReboot = true)
-                if (st.armed) break
-                observer.marker("re-arm attempt $attempt failed: ${st.error}")
-            }
-            if (st?.armed != true) {
-                _state.value = _state.value.copy(commandPath = CommandPath.REARM_FAILED)
-                observer.marker("re-arm after reboot FAILED; POST /pump/arm (empty body = stored LTSS) or reconnect")
+            observer.marker("re-arming on the existing link (${trigger.label}: $reason)")
+            // The pump may be booting (self-test ~10 s): give it a moment before the handshake.
+            kotlinx.coroutines.delay(REARM_DELAY_MS)
+            if (ble.status.value.state != LinkState.CONNECTED) {
+                outcome = "the Bluetooth link is down - reconnect"
+                activity.end(act, CommandActivity.Result.FAILED, outcome)
+                rearmGuard.finished(_state.value.resetCount)
                 return
             }
-            // Prove the command path with a read-only command (getLogRecord of the pump-log head). Any
-            // answer, a NACK included, proves it ([command] moves the path to PROVEN).
-            val head = _state.value.latestTherapyEvent ?: 0L
-            val probe = readEvent(head)
-            observer.marker(
-                "re-armed after reboot; read-only probe getLogRecord($head): " +
-                    (probe.exceptionOrNull()?.message ?: "answered") + " -> command path ${_state.value.commandPath}",
-            )
-        } finally {
-            rearmInProgress.set(false)
+            val st = armOnce(ltss, afterReboot = true)
+            if (!st.armed) {
+                notProven = true
+                outcome = "arm failed: ${st.error}"
+            } else {
+                // Any answer, a NACK included, proves the path ([commandLocked] moves it to PROVEN).
+                val probe = probePath()
+                if (probe.isSuccess) {
+                    outcome = "re-armed (startSeq ${st.startSeq}); a read-only log read was answered"
+                } else {
+                    notProven = true
+                    outcome = "re-armed (startSeq ${st.startSeq}), but the read-only log read was not answered: " +
+                        (probe.exceptionOrNull()?.message ?: "no answer")
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            rearmGuard.finished(_state.value.resetCount)
+            throw e
         }
+        rearmGuard.finished(_state.value.resetCount)
+        observer.marker("re-arm (${trigger.label}): $outcome -> command path ${_state.value.commandPath}")
+        activity.end(act, if (notProven) CommandActivity.Result.FAILED else CommandActivity.Result.DONE, outcome)
+        if (notProven) {
+            // A command left unanswered after an arm: the path is not proven. One extra re-arm, by itself.
+            if (_state.value.armed) _state.value = _state.value.copy(commandPath = CommandPath.UNANSWERED)
+            if (decideRearm(RearmGuard.Trigger.UNANSWERED, _state.value.resetCount, outcome)) {
+                runRearm(RearmGuard.Trigger.UNANSWERED, outcome)
+            }
+        }
+    }
+
+    /** One read-only command (getLogRecord of the pump-log head) to prove the path. No unanswered hook. */
+    private suspend fun probePath(): Result<TwiistChannel.Frame> {
+        val head = _state.value.latestTherapyEvent ?: 0L
+        val payload = le16(0) + byteArrayOf(
+            (head and 0xFF).toByte(), ((head shr 8) and 0xFF).toByte(),
+            ((head shr 16) and 0xFF).toByte(), ((head shr 24) and 0xFF).toByte(),
+        )
+        return commandMutex.withLock { commandLocked(GET_LOG_RECORD_OPCODE, payload, PROBE_TIMEOUT_MS) }
+    }
+
+    /**
+     * A command went unanswered on an armed session: the path is not proven, whatever answered before.
+     * Hold therapy and re-arm on the same link once by itself (or give up, when the extra re-arm was used).
+     * Not while a restart is expected or a re-arm already runs: those own the path.
+     */
+    private fun onUnanswered(opcode: Int, why: String) {
+        val s = _state.value
+        val reason = "no answer to %s 0x%04X".format(ProtocolStatus.opcodeName(opcode), opcode)
+        when (UnansweredRule.decide(s.armed && session.channel != null, s.commandPath, rearmGuard.runningTrigger != null, autoRearmOnReboot)) {
+            UnansweredRule.Action.IGNORE -> {
+                observer.marker("$reason while the command path is ${s.commandPath}: no further re-arm")
+                return
+            }
+            UnansweredRule.Action.HOLD -> {
+                observer.marker("$reason: command path not proven ($why); automatic re-arm is off")
+                _state.value = s.copy(commandPath = CommandPath.UNANSWERED)
+                return
+            }
+            UnansweredRule.Action.REARM -> observer.marker("$reason: command path not proven ($why)")
+        }
+        if (decideRearm(RearmGuard.Trigger.UNANSWERED, s.resetCount, reason)) {
+            _state.value = _state.value.copy(commandPath = CommandPath.UNANSWERED)
+            scope.launch { runRearm(RearmGuard.Trigger.UNANSWERED, reason) }
+        }
+    }
+
+    /** True while an automatic re-arm runs or a restart is still expected. */
+    private fun rearmSettling(): Boolean {
+        val p = _state.value.commandPath
+        return rearmGuard.runningTrigger != null || p == CommandPath.AWAITING_REBOOT || p == CommandPath.REBOOTED ||
+            p == CommandPath.UNANSWERED || p == CommandPath.REARMING
+    }
+
+    /** Wait (bounded) for an automatic re-arm or an expected restart to finish. True if one was waited for. */
+    private suspend fun awaitRearmSettled(maxMs: Long): Boolean {
+        if (!rearmSettling()) return false
+        val deadline = System.currentTimeMillis() + maxMs
+        while (rearmSettling() && System.currentTimeMillis() < deadline) kotlinx.coroutines.delay(250)
+        return true
+    }
+
+    /**
+     * Prove the command path of the armed session with one read-only command (a reconnect whose link is
+     * already up and armed). Unanswered: the app re-arms once more by itself; this waits for that and
+     * reports whether the path is proven afterwards.
+     */
+    suspend fun provePath(): Result<String> {
+        if (!_state.value.armed) return Result.failure(IllegalStateException("not armed"))
+        awaitRearmSettled(AUTO_REARM_WAIT_MS)
+        if (_state.value.commandPath == CommandPath.PROVEN) return Result.success("command path proven")
+        if (_state.value.commandPath == CommandPath.REARM_FAILED) {
+            return Result.failure(IllegalStateException("command path: " + CommandPath.REARM_FAILED.label))
+        }
+        val act = activity.begin("check the pump answers", GET_LOG_RECORD_OPCODE)
+        val probe = probePath()
+        if (probe.isSuccess) {
+            activity.end(act, CommandActivity.Result.ANSWERED, "the pump answers commands")
+            return Result.success("a read-only log read was answered: command path proven")
+        }
+        activity.end(act, CommandActivity.Result.NO_ANSWER, "no answer to a read-only log read")
+        onUnanswered(GET_LOG_RECORD_OPCODE, probe.exceptionOrNull()?.message ?: "no answer")
+        awaitRearmSettled(AUTO_REARM_WAIT_MS)
+        return if (_state.value.commandPath == CommandPath.PROVEN) {
+            Result.success("not answered at first; the app re-armed on the same link and the path is now proven")
+        } else {
+            Result.failure(IllegalStateException("the pump does not answer commands (command path: ${_state.value.commandPath.label})"))
+        }
+    }
+
+    /**
+     * Re-arm on the existing link and prove the path: the Re-arm wizard, `POST /pump/rearm`, and a reconnect
+     * that finds the link up but the path held. An automatic re-arm (or an expected restart) that is under
+     * way is waited for instead of starting a second arm.
+     */
+    suspend fun rearmAndProve(ltssHex: String, trigger: RearmGuard.Trigger): Result<String> {
+        if (ble.status.value.state != LinkState.CONNECTED) return Result.failure(IllegalStateException("not connected - reconnect first"))
+        if (awaitRearmSettled(AUTO_REARM_WAIT_MS) && _state.value.commandPath == CommandPath.PROVEN) {
+            return Result.success("an automatic re-arm finished first and the pump answers: no second arm")
+        }
+        val st = arm(ltssHex, afterReboot = true, trigger = trigger)
+        if (!st.armed) return Result.failure(IllegalStateException("re-arm failed: ${st.error}"))
+        return provePath().map { "re-armed on the existing link (startSeq ${st.startSeq}); $it" }
     }
 
     /**
@@ -478,19 +671,48 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
      */
     private fun isRekey(value: ByteArray): Boolean = RekeyRule.isRekey(
         armed = _state.value.armed,
-        arming = arming || rearmInProgress.get(),
+        arming = arming || rearmGuard.runningTrigger != null,
         msSinceArm = System.currentTimeMillis() - armedAtMs,
         armedMaterialHex = armedRisHex,
         notifiedHex = value.copyOf(minOf(value.size, 20)).toHex(),
-        pathAlreadyHeld = _state.value.commandPath.afterReboot,
+        pathAlreadyHeld = _state.value.commandPath.rearmUnderway,
     )
 
-    /** Called from the status handler when [RebootDetector] reports a pump reboot. */
-    private fun onPumpReboot(reason: String) {
-        Timber.tag("PUMP").w("pump reboot detected: %s", reason)
-        observer.marker("pump reboot detected: $reason (old session: commands unanswered until re-armed)")
+    /** A restart signal that is not part of a status update (the `e5332023` re-key, no restart seen). */
+    private fun onPumpReboot(reason: String, trigger: RearmGuard.Trigger) {
+        Timber.tag("PUMP").w("pump restart signal: %s", reason)
+        observer.marker("pump restart signal: $reason (old session: commands unanswered until re-armed)")
+        if (!autoRearmOnReboot) {
+            _state.value = _state.value.copy(commandPath = CommandPath.REBOOTED, lastReboot = reason)
+            return
+        }
+        if (!decideRearm(trigger, _state.value.resetCount, reason)) {
+            // Nothing will re-arm for this signal: do not leave the path waiting for a restart.
+            if (_state.value.commandPath == CommandPath.AWAITING_REBOOT && rearmGuard.runningTrigger == null) {
+                _state.value = _state.value.copy(commandPath = CommandPath.UNKNOWN)
+            }
+            return
+        }
         _state.value = _state.value.copy(commandPath = CommandPath.REBOOTED, lastReboot = reason)
-        if (autoRearmOnReboot) scope.launch { rearmAfterReboot(reason) }
+        scope.launch { runRearm(trigger, reason) }
+    }
+
+    /**
+     * `alarmReset` was accepted (or its answer was lost): the pump restarts. Hold therapy until the restart
+     * is seen ([RebootDetector] then re-arms once); if none is seen in [ALARM_RESET_RESTART_WAIT_MS], re-arm anyway.
+     */
+    private fun onAlarmResetSent() {
+        alarmResetGuard.sent(System.currentTimeMillis(), _state.value.resetCount)
+        val p = _state.value.commandPath
+        if (p == CommandPath.UNKNOWN || p == CommandPath.PROVEN || p == CommandPath.UNANSWERED) {
+            _state.value = _state.value.copy(commandPath = CommandPath.AWAITING_REBOOT)
+        }
+        scope.launch {
+            kotlinx.coroutines.delay(ALARM_RESET_RESTART_WAIT_MS)
+            if (_state.value.commandPath == CommandPath.AWAITING_REBOOT) {
+                onPumpReboot("no restart seen within ${ALARM_RESET_RESTART_WAIT_MS / 1000} s after the alarm reset", RearmGuard.Trigger.NO_RESTART_SEEN)
+            }
+        }
     }
 
     private fun onNotification(ev: NotificationEvent) {
@@ -525,7 +747,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                     observer.record(rawObservation(ev, channel, if (rekey) "session re-keyed by the pump: re-arming" else "session material (own arm)"))
                     if (rekey) {
                         _state.value = _state.value.copy(lastRekeyAtMs = ev.timeMs)
-                        onPumpReboot("the pump re-keyed the session (e5332023 notification)")
+                        onPumpReboot("the pump re-keyed the session (e5332023 notification)", RearmGuard.Trigger.REKEY)
                     }
                 }
                 else -> observer.record(rawObservation(ev, channel, null))
@@ -607,10 +829,18 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 // Pump reboot (alarmReset / battery): status seq restarts at 1 and resetCount +1, both on the
                 // FIRST post-reboot frame. Decide before publishing it, so no reader ever sees the rebooted
                 // status with the old session's command path. The old session keeps decrypting status
-                // but stops answering commands -> re-arm on this link (onPumpReboot below).
+                // but stops answering commands -> re-arm on this link, once per restart (RearmGuard).
                 val rebootReason = rebootDetector.onStatus(frame.seq, u16(30))
+                if (rebootReason != null) {
+                    Timber.tag("PUMP").w("pump reboot detected: %s", rebootReason)
+                    observer.marker("pump reboot detected: $rebootReason (old session: commands unanswered until re-armed)")
+                }
+                // Hold the path only when a re-arm will follow; a dropped duplicate leaves it as it is.
+                val rearmNow = rebootReason != null && autoRearmOnReboot &&
+                    decideRearm(RearmGuard.Trigger.REBOOT, u16(30), rebootReason)
+                val holdPath = rearmNow || (rebootReason != null && !autoRearmOnReboot)
                 _state.value = _state.value.copy(
-                    commandPath = if (rebootReason != null) CommandPath.REBOOTED else _state.value.commandPath,
+                    commandPath = if (holdPath) CommandPath.REBOOTED else _state.value.commandPath,
                     lastReboot = rebootReason ?: _state.value.lastReboot,
                     // pumpState is a u16 bit set occupying bytes 0-1.
                     pumpState = u16(0),
@@ -672,7 +902,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                     )
                     Timber.tag("PUMP").i("TRANSITION %s".format(t.description))
                 }
-                rebootReason?.let { reason -> onPumpReboot(reason) }
+                if (rearmNow) scope.launch { runRearm(RearmGuard.Trigger.REBOOT, rebootReason) }
             }
             if (frame.opcode == StatusPushes.LOOP_STATUS_OPCODE) {
                 _state.value = _state.value.copy(
@@ -762,6 +992,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         therapyNumber: Int? = null,
     ): TherapyOutcome {
         val s = _state.value
+        val name = ProtocolStatus.opcodeName(opcode)
+        var tracked = false
         val outcome = when {
             session.channel == null -> TherapyOutcome.Failed(opcode, null, "not armed")
             opcode in RisGate.UNSUPPORTED -> TherapyOutcome.Failed(opcode, null, UNSUPPORTED_TEXT.format(opcode))
@@ -771,16 +1003,34 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 TherapyOutcome.Failed(opcode, null, "therapy command held: " + s.commandPath.label)
             // Held across send AND settle: no other command may run while this one's outcome is open.
             else -> commandMutex.withLock {
+                // Re-checked under the lock: two callers queued on it must not both send.
+                val now = _state.value
+                val held = when {
+                    now.commandPath.blocksTherapy -> "therapy command held: " + now.commandPath.label
+                    opcode == ALARM_RESET_OPCODE ->
+                        alarmResetGuard.refusal(System.currentTimeMillis(), now.resetCount)
+                            ?: PumpReadiness.alarmResetRefusal(now)
+                    else -> null
+                }
+                if (held != null) return@withLock TherapyOutcome.Failed(opcode, null, held)
+                val act = activity.begin(name, opcode)
+                tracked = true
                 val seq = session.appSeq
-                TherapyCommandRunner.runOnce(
+                val o = TherapyCommandRunner.runOnce(
                     opcode = opcode,
                     value = value,
                     therapyNumber = therapyNumber ?: session.chainToken,
                     timeoutMs = timeoutMs,
-                    send = { payload -> commandLocked(opcode, payload, timeoutMs) },
+                    send = { payload -> commandLocked(opcode, payload, timeoutMs, track = false, therapyPrefixed = true) },
                     evidence = { statusEvidence() },
                     settleAfterTimeout = { settleAfterTimeout(seq, opcode, maxOf(timeoutMs, SETTLE_MIN_MS)) },
                 )
+                // The first alarmReset restarts the pump: hold until the restart, and never send a second.
+                if (opcode == ALARM_RESET_OPCODE && (o is TherapyOutcome.Accepted || o is TherapyOutcome.OutcomeUnknown)) {
+                    onAlarmResetSent()
+                }
+                activity.end(act, activityResult(o), activityDetail(o))
+                o
             }
         }
         val text = when (outcome) {
@@ -794,7 +1044,54 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
             Timber.tag("PUMP").w(text)
         }
         _state.value = _state.value.copy(lastTherapyOutcome = text)
+        if (outcome is TherapyOutcome.Failed && !tracked) {
+            activity.note(name, opcode, CommandActivity.Result.NOT_SENT, outcome.reason)
+        }
+        reportTherapyFailure(name, outcome)
+        // A command left unanswered: the path is not proven (alarmReset excepted: the pump restarts).
+        if (outcome is TherapyOutcome.OutcomeUnknown && opcode != ALARM_RESET_OPCODE) onUnanswered(opcode, outcome.summary)
         return outcome
+    }
+
+    private fun activityResult(o: TherapyOutcome): CommandActivity.Result = when (o) {
+        is TherapyOutcome.Accepted -> CommandActivity.Result.ACCEPTED
+        is TherapyOutcome.Nacked -> CommandActivity.Result.REFUSED
+        is TherapyOutcome.OutcomeUnknown -> CommandActivity.Result.NO_ANSWER
+        is TherapyOutcome.Failed -> CommandActivity.Result.NOT_SENT
+    }
+
+    private fun activityDetail(o: TherapyOutcome): String = when (o) {
+        is TherapyOutcome.Accepted -> if (o.late) "answered late" else ""
+        is TherapyOutcome.Nacked -> FailureText.nackPlain(o.code, o.frame.payload)
+        is TherapyOutcome.OutcomeUnknown -> "it may or may not have run; not resent"
+        is TherapyOutcome.Failed -> o.reason
+    }
+
+    /** Raise the failure alert for a therapy command that did not go through (in plain words). */
+    private fun reportTherapyFailure(name: String, o: TherapyOutcome) {
+        when (o) {
+            is TherapyOutcome.Accepted -> Unit
+            is TherapyOutcome.Nacked -> activity.raise(
+                CommandActivity.AlertKind.NACK,
+                "Pump refused $name",
+                FailureText.nackPlain(o.code, o.frame.payload),
+                o.description,
+                pumpMessage = o.code?.let { FailureText.pumpMessage(it) },
+            )
+            is TherapyOutcome.OutcomeUnknown -> activity.raise(
+                CommandActivity.AlertKind.NO_ANSWER,
+                "No answer to $name",
+                if (o.opcode == ALARM_RESET_OPCODE) {
+                    "No answer to the alarm reset; the pump is probably restarting. It was not resent. The app " +
+                        "waits for the restart and then re-arms on the same link once."
+                } else {
+                    FailureText.noAnswer(name, therapy = true) + " The app checks the link and re-arms once if needed."
+                },
+                o.summary,
+            )
+            is TherapyOutcome.Failed ->
+                activity.raise(CommandActivity.AlertKind.NOT_SENT, "$name was not sent", FailureText.appRefusal(o.reason), o.reason)
+        }
     }
 
     /**
@@ -1644,13 +1941,67 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
      * naming this opcode with the seq echoed. Any other frame that arrives meanwhile is dropped and
      * logged. Commands are serialised by [commandMutex].
      */
-    suspend fun command(opcode: Int, payload: ByteArray = ByteArray(0), timeoutMs: Long = 4000): Result<TwiistChannel.Frame> =
-        commandMutex.withLock { commandLocked(opcode, payload, timeoutMs) }
+    suspend fun command(opcode: Int, payload: ByteArray = ByteArray(0), timeoutMs: Long = 4000): Result<TwiistChannel.Frame> {
+        val r = commandMutex.withLock { commandLocked(opcode, payload, timeoutMs) }
+        if (r.exceptionOrNull() is CommandTimeoutException) {
+            val name = ProtocolStatus.opcodeName(opcode)
+            activity.raise(
+                CommandActivity.AlertKind.NO_ANSWER,
+                "No answer to $name",
+                FailureText.noAnswer(name, therapy = false) + " The command path is not proven any more; the app " +
+                    "re-arms on the same link once by itself.",
+                r.exceptionOrNull()?.message ?: "no answer",
+            )
+            // A command left unanswered: the path is not proven, whatever answered before.
+            onUnanswered(opcode, r.exceptionOrNull()?.message ?: "no answer")
+        }
+        return r
+    }
 
-    /** [command] body; the caller holds [commandMutex]. */
-    private suspend fun commandLocked(opcode: Int, payload: ByteArray, timeoutMs: Long): Result<TwiistChannel.Frame> {
-        if (opcode in RisGate.UNSUPPORTED) return Result.failure(IllegalArgumentException(UNSUPPORTED_TEXT.format(opcode)))
-        val ch = session.channel ?: return Result.failure(IllegalStateException("not armed"))
+    /**
+     * [command] body; the caller holds [commandMutex]. [track] puts it on the activity line (therapy
+     * commands are tracked by [sendTherapy] instead, after their settle). [therapyPrefixed] is true only
+     * when [payload] starts with a therapy number ([sendTherapy]): only then does the reply carry the
+     * next one ([TherapyNumberChain]).
+     */
+    private suspend fun commandLocked(
+        opcode: Int,
+        payload: ByteArray,
+        timeoutMs: Long,
+        track: Boolean = true,
+        therapyPrefixed: Boolean = false,
+    ): Result<TwiistChannel.Frame> {
+        val name = ProtocolStatus.opcodeName(opcode)
+        if (opcode in RisGate.UNSUPPORTED) {
+            if (track) activity.note(name, opcode, CommandActivity.Result.NOT_SENT, UNSUPPORTED_TEXT.format(opcode))
+            return Result.failure(IllegalArgumentException(UNSUPPORTED_TEXT.format(opcode)))
+        }
+        val ch = session.channel ?: run {
+            if (track) activity.note(name, opcode, CommandActivity.Result.NOT_SENT, "not armed")
+            return Result.failure(IllegalStateException("not armed"))
+        }
+        val act = if (track) activity.begin(name, opcode) else null
+        val r = commandLockedInner(ch, opcode, payload, timeoutMs, therapyPrefixed)
+        if (act != null) {
+            val f = r.getOrNull()
+            when {
+                f != null && f.opcode == 0xFF80 ->
+                    activity.end(act, CommandActivity.Result.REFUSED, FailureText.nackPlain(ProtocolStatus.nackCode(f.payload), f.payload))
+                f != null -> activity.end(act, CommandActivity.Result.ANSWERED)
+                r.exceptionOrNull() is CommandTimeoutException -> activity.end(act, CommandActivity.Result.NO_ANSWER, "no answer from the pump")
+                else -> activity.end(act, CommandActivity.Result.FAILED, r.exceptionOrNull()?.message ?: "failed")
+            }
+        }
+        return r
+    }
+
+    private suspend fun commandLockedInner(
+        ch: TwiistChannel,
+        opcode: Int,
+        payload: ByteArray,
+        timeoutMs: Long,
+        therapyPrefixed: Boolean,
+    ): Result<TwiistChannel.Frame> {
         val seq = session.appSeq
         val frame = ch.buildFrame(seq, opcode, payload)
         val request = InFlightRequest(seq, opcode, System.currentTimeMillis())
@@ -1674,27 +2025,18 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 commands = _state.value.commands + 1,
             )
             val resp = replies.awaitReply(request, timeoutMs)
-            if (resp.opcode == 0xFF80) {
-                // A NACK also carries the pump's current therapy number, but at bytes 4..5
-                // (`nextValidTherapyNumber`); bytes 2..3 are the NACK code. Reading the code as a
-                // token poisoned the chain and made the retry send the NACK code itself as the
-                // therapy number (measured live 2026-11-30: 0x13EE then 0x13F4 0x13F4).
-                ProtocolStatus.nackNextTherapyNumber(resp.payload)?.let { next ->
-                    session.chainToken = next
-                    session.chainStarted = true
-                }
-            } else if (resp.payload.size >= 4) {
-                // Therapy responses are `echoTherapyNumber(u16) | nextTherapyNumber(u16) [| extra u16]`.
-                // The next therapy number is therefore always payload[2..3] — NOT the tail: the bolus
-                // calculator appends a bolusID, so the tail there is the bolus id, not a therapy number.
-                session.chainToken = (resp.payload[2].toInt() and 0xFF) or ((resp.payload[3].toInt() and 0xFF) shl 8)
-                session.chainStarted = true
-            }
+            // The next therapy number comes from a NACK (bytes 4..5, never the NACK code at 2..3) or
+            // from the reply to a therapy-prefixed command (bytes 2..3, never the tail: the bolus
+            // calculator appends a bolus id). A Simple command's reply (e.g. getLogRecord, whose bytes
+            // 2..3 are size/log-file data) carries none and leaves the chain alone; taking it gave the
+            // next therapy command a junk number (NACK 0x13F4).
+            session.onReply(therapyPrefixed, resp.opcode, resp.payload)
             _state.value = _state.value.copy(
                 responses = _state.value.responses + 1,
                 // Any answer (a NACK included) proves the command path of this session.
                 commandPath = _state.value.commandPath.onAnswered(),
             )
+            rearmGuard.onAnswered()
             Result.success(resp)
         } catch (e: TimeoutCancellationException) {
             Result.failure(CommandTimeoutException(opcode, timeoutMs))
@@ -1808,9 +2150,20 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         /** Minimum wait for a fresh status after a timeout (pushes arrive every ~2-5 s). */
         const val SETTLE_MIN_MS = 6_000L
 
-        /** Automatic re-arm after a reboot: attempts and the delay before each (pump boot self-test ~10 s). */
-        const val REARM_ATTEMPTS = 3
+        /** Delay before an automatic re-arm (the pump may be booting; its self-test takes ~10 s). */
         const val REARM_DELAY_MS = 3_000L
+
+        /** getLogRecord: the read-only command that proves the path. */
+        const val GET_LOG_RECORD_OPCODE = 0x0502
+
+        /** How long the proving read may take. */
+        const val PROBE_TIMEOUT_MS = 4_000L
+
+        /** How long a manual re-arm / reconnect waits for an automatic re-arm (or an expected restart). */
+        const val AUTO_REARM_WAIT_MS = 60_000L
+
+        /** After an accepted alarm reset: re-arm anyway when no restart is seen within this. */
+        const val ALARM_RESET_RESTART_WAIT_MS = 30_000L
     }
 }
 

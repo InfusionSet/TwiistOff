@@ -27,8 +27,38 @@ object BolusPayload {
 
     const val EPOCH_2008_SECONDS = 1199145600L
 
+    /**
+     * Smallest bolus the pump accepts, 0.01 U units: 0.05 U. Measured on the bench pump: 0.01, 0.02, 0.03 and
+     * 0.04 U are refused `0x13EE` (range check, nothing logged); 0.05 U is accepted. Above it the pump takes
+     * 0.01 U steps as sent (0.07 U is logged as 0.07 U delivered of 0.07 U requested).
+     */
+    const val MIN_BOLUS_UE2 = 5
+
+    /** Why [ue2] cannot be sent as a bolus with this max bolus (0.01 U), or null when it can. */
+    fun amountProblem(ue2: Int, maxBolusUe2: Int): String? = when {
+        ue2 <= 0 -> "Amount must be greater than 0"
+        ue2 < MIN_BOLUS_UE2 -> "Below the pump's smallest bolus (%.2f U)".format(MIN_BOLUS_UE2 / 100.0)
+        ue2 > maxBolusUe2 -> "Above the max bolus (%.2f U)".format(maxBolusUe2 / 100.0)
+        else -> null
+    }
+
+    /**
+     * Units text -> 0.01 U steps, rounded half-up to the hundredth (1.15 -> 115, 0.125 -> 13), exactly:
+     * decimal arithmetic, since `1.15 * 100.0` is 114.999... and truncating it would deliver 1.14 U.
+     * Null when [units] is not a number or is outside 0..655.35 U.
+     */
+    fun unitsToUe2(units: String): Int? {
+        val ue2 = units.trim().toBigDecimalOrNull()
+            ?.movePointRight(2)
+            ?.setScale(0, java.math.RoundingMode.HALF_UP)
+            ?: return null
+        if (ue2.signum() < 0 || ue2 > java.math.BigDecimal(0xFFFF)) return null
+        return ue2.toInt()
+    }
+
+    /** Correction-bolus value for [units] (rounded by [unitsToUe2]); an unparsable amount is 0. */
     fun build(units: String, nowMs: Long = System.currentTimeMillis()): ByteArray =
-        buildUe2(((units.toDoubleOrNull() ?: 0.0) * 100.0).toInt().coerceIn(0, 0xFFFF), nowMs)
+        buildUe2(unitsToUe2(units) ?: 0, nowMs)
 
     fun buildUe2(ue2: Int, nowMs: Long = System.currentTimeMillis(), bgE2: Int = 0): ByteArray {
         val out = ByteArray(17)

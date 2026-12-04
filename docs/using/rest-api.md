@@ -23,7 +23,7 @@ in the same change.
 - **BENCH ONLY.** Never point this at a pump connected to a human being. Saline/water only. See
   [docs home](../index.md) and [Bench testing](bench-testing.md).
 - The protocol it speaks is an independently derived, unofficial understanding of the pump. See
-  [How to write a driver](../driver/index.md) for the wire protocol behind these routes.
+  [What a driver needs](../driver/index.md) for the wire protocol behind these routes.
 - **Every route is "dev-only"** in the sense that it exists only in debug builds. The
   *dangerous* subset is called out per-route and summarised in §4.
 - **Release the pump when you stop:** `POST /disconnect` and confirm `"state": "DISCONNECTED"`.
@@ -32,7 +32,7 @@ in the same change.
 ### Verification states and the TBD convention
 
 The route reference carries a **Danger** class (§4) *and* a verification state. States use the same
-legend as [How to write a driver](../driver/index.md) and the README status board:
+legend as [What a driver needs](../driver/index.md) and the README status board:
 
 | Tag | Meaning |
 |-----|---------|
@@ -176,12 +176,12 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | `POST /settings/verify` (= `/setup/verify`) | READ | `verifyTherapySettings 0x800F` with the app's record (read-only for the pump). |
 | `GET /pump/conditions` | READ | Active pump conditions and, per kind of command, allowed or the refusal (the delivery gate's table). |
 | `GET /recovery[?kind=]`, `POST /recovery/begin?kind=`, `POST /recovery/choice` | READ / LOW | A recovery wizard's plan from the live state; start a wizard; record "same cassette?" / "line fixed?". App only. |
-| `POST /pump/stop-basal`, `POST /pump/resume-basal` | **HIGH** | `stopBasal 0x8103`; verify + `startBasal 0x8100` from the stored settings. |
+| `POST /pump/stop-basal`, `POST /pump/resume-basal` | **HIGH** | `stopBasal 0x8103` (also ends a running temp basal, and stops a running bolus with alert 409-0003 Interrupted Bolus); verify + `startBasal 0x8100` from the stored settings (the pattern; a stopped temp basal does not come back). |
 | `POST /pump/silence`, `POST /pump/clear-alert?mask=`, `POST /pump/clear-notice?mask=` | MED | `silenceAlarms 0x0700` (not yet sent on the bench); `clearPumpAlert 0x0400` / `clearPumpNotice 0x0402` with a bit mask. |
 | `POST /pump/battery-change`, `POST /pump/cassette-change` | **HIGH** | `batteryChange 0x8805` (or `0x8804` on older firmware) / `cassetteChange 0x8804`; refused while basal runs. |
 | `POST /pump/cassette-volume?units=` | MED | `adjustStartingCassetteVolume 0x8002`. |
 | `POST /pump/rearm` | MED | Re-arm on the existing link with the stored key, then prove the command path. |
-| `POST /pump/calculator-bolus?units=&bg=&carbs=` | HIGH | Bench: a calculator bolus with an optional BG (mg/dL) and carbs (g), sent once: `0x8400` with a BG, `0x8401` when carbs are given. The pump sets the bolus category (BG only 3, carbs only 2, both 4) and logs `0x0082` / `0x007E`; these also feed the pump's own loop. Gated like a bolus; the amount must not exceed the stored max bolus. UI: Advanced → Pump tools. |
+| `POST /pump/calculator-bolus?units=&bg=&carbs=` | HIGH | Bench: a calculator bolus with an optional BG (mg/dL) and carbs (g), sent once: `0x8400` with a BG, `0x8401` when carbs are given. The pump sets the bolus category (BG only 3, carbs only 2, both 4) and logs `0x0082` / `0x007E`; these also feed the pump's own loop. Gated like a bolus; the amount must be at least 0.05 U (the pump's smallest bolus) and not above the stored max bolus. UI: Advanced → Pump tools. |
 | `POST /scan/start` | LOW | Starts a BLE scan. |
 | `POST /scan/stop` | LOW | Stops scanning. |
 | `POST /connect?address=` | LOW | Connects; bonding may start. |
@@ -201,6 +201,7 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | `POST /pump/observed/clear` | LOW | Clears the observation rings and counters (host state only). |
 | `GET /pump/state` | READ | Session state — **contains `sessionSalt`** (secret material for the session log). |
 | `GET /pump/ready` | READ | Fresh status summary; `canDeliver` (0x0040, configured, no alarm, path ok) vs `isDelivering` (basal > 0). |
+| `GET /pump/activity` | READ | The app's activity line: commands running now, recent results, and the last failure in plain words (the alert the phone shows). No pump I/O. |
 | `POST /pump/arm` | MED | Establishes the crypto session; LTSS in the body or, empty body, the stored one; MTU 247. |
 | `POST /pump/command` | **HIGH** | Sealed arbitrary opcode/payload, no therapy prefix. Delivery opcodes are reachable. |
 | `POST /pump/command-token` | **HIGH** | Same, with the therapy number prefixed (settings/delivery family). Sent once; never auto-resent. |
@@ -287,8 +288,9 @@ company ID `0x026B`). `mfg` is the raw manufacturer payload after the company ID
 
 #### `POST /scan/start`, `POST /scan/stop`
 
-Start/stop the BLE scan. `start` clears the previous device list. The pump only advertises in
-windows (button hold, link drop), so an empty scan usually means "press the pump button".
+Start/stop the BLE scan. `start` clears the previous device list. A scan is for pairing: a connected
+pump does not advertise, and a bonded pump needs no scan (connect to its remembered address, or
+`POST /setup/reconnect`). An empty scan during pairing usually means the pump is not in pairing mode yet.
 
 ```json
 {"ok": true}
@@ -536,13 +538,20 @@ reconnect banner call it too. A run goes through `SetupRunner`, the path the Con
    a short scan only if that connect fails, taking only a candidate that advertises the remembered
    name. The connect reports success once the GATT services are discovered.
 2. **Registration**: records "already registered" for the link (local, no pump I/O).
-3. **Arm** with the stored key (skipped when armed); the arm requests MTU 247 once.
+3. **Arm** with the stored key; the arm requests MTU 247 once. When the link is already up and armed,
+   this step is skipped **only if the command path is not held**: with the path held (a restart, an
+   unanswered command, `REARM_FAILED`) it re-arms on the same link and proves the path, as
+   `POST /pump/rearm` does. A link that is up is not "ready" while the pump does not answer commands.
 4. **First status**: waits up to 10 s for a decoded `pumpStatus`.
-5. **Readiness**: the `GET /pump/ready` verdict, e.g. `CAN DELIVER; delivering basal 2.00 U/h`.
+5. **Command path**: when no command has been answered on the session yet, one read-only
+   `getLogRecord` must be answered (unanswered: the app re-arms once more by itself and checks again).
+6. **Readiness**: the `GET /pump/ready` verdict, e.g. `CAN DELIVER; delivering basal 2.00 U/h`.
 
 It sends nothing that changes delivery or settings: a running basal, a temp basal or an alarm is
 observed, never touched. A failed attempt is followed by a wait of 20 s, 60 s, then 180 s; after 4
-attempts the run stops with phase `FAILED` and the reason. If the first status shows the pump
+attempts the run stops with phase `FAILED` and the reason. A re-arm or path check that ends with the
+pump still not answering stops the run at once (phase `FAILED`, "the pump does not answer commands: …"):
+another try would only stack arms on the same link. If the first status shows the pump
 unconfigured or unprimed, `needsSetUp` is `true` and the app hands over to the cassette set-up wizard.
 
 **Invalid state.** A run that finds the pump no longer matching the stored session stops at once with
@@ -555,7 +564,7 @@ retried with the back-off and never change the setting.
 
 - A run already in progress is left alone (`"result":"a reconnect is already running (…)"`); a pending
   retry is cut short and a fresh run starts.
-- `wait=true` answers when the attempt ends (ready, failed, or the first retry wait), at most 75 s.
+- `wait=true` answers when the attempt ends (ready, failed, or the first retry wait), at most 120 s.
 - `cancel=true` stops a run or a pending retry (phase `CANCELLED`).
 - With no remembered pump or no stored key: `409`, phase `NO_PREVIOUS_SESSION`.
 - The start-up setting does not apply here: an on-demand run works with it off.
@@ -901,12 +910,20 @@ the post-arm setup stages; the registration decision is kept.
 curl -s -X POST "http://127.0.0.1:8090/pump/arm"     # re-arm with the stored LTSS
 ```
 
-**Automatic re-arm on a pump reboot.** PumpLink watches every `pumpStatus`: when the frame `seq`
-restarts or `resetCount` (bytes 30–31) changes, it marks `commandPath` `REBOOTED`, re-arms on the
-existing link with the session's LTSS (up to 3 attempts, 3 s apart), then sends one read-only
+**Automatic re-arm on a pump reboot, once.** PumpLink watches every `pumpStatus`: when the frame `seq`
+restarts or `resetCount` (bytes 30–31) changes, it marks `commandPath` `REBOOTED`, re-arms **once** on
+the existing link with the session's LTSS (3 s after the restart), then sends one read-only
 `getLogRecord` of the log head. `commandPath` goes `REBOOTED → REARMING → UNPROVEN_AFTER_REARM →
-PROVEN`; therapy commands are refused (`outcome: NOT_SENT`) in every state before `PROVEN`. If the
-re-arm fails the state is `REARM_FAILED`: `POST /pump/arm` (empty body) or reconnect.
+PROVEN`; therapy commands are refused (`outcome: NOT_SENT`) in every held state. Arms are
+single-flight: another restart signal for the same restart is dropped (logged in `GET /pump/observed`),
+and `POST /pump/arm` while an arm runs answers `armed:false` with `"error":"arm not started: a re-arm is
+already running (…)"`.
+
+**An unanswered command un-proves the path.** Any command left with no answer (a therapy command's
+`OUTCOME_UNKNOWN`, or a plain command's timeout) moves `commandPath` to `UNANSWERED` and the app re-arms
+once more by itself. If commands still go unanswered (or the arm fails twice) the state is
+`REARM_FAILED`: `POST /setup/reconnect`, `POST /pump/rearm` or `POST /pump/arm` (empty body).
+`GET /pump/ready` never reports `PROVEN` while commands go unanswered.
 
 - `400 {"ok":false,"error":"ltss required: none in the request and none stored"}` when there is no LTSS
   anywhere; `400` with the reason for a malformed one.
@@ -952,7 +969,8 @@ Waits up to 6 s for a fresh `pumpStatus`, then reports readiness, separating **c
 
 - `pumpReady` — `pumpState` bit `0x0040` therapy-ready set, `configurationState` `0x1FFF` (when
   reported), no alarm, not in cassette-change mode.
-- `canDeliver` — `pumpReady`, armed, and `commandPath` not held after a reboot.
+- `canDeliver` — `pumpReady`, armed, and `commandPath` not held (after a restart, an alarm reset, or a
+  command left unanswered).
 - `isDelivering` — basal rate (bytes 42–43) > 0.
 - `blockers` — why `canDeliver` is false (e.g. `"pump not configured (configurationState 0x0000) -
   Configure pump writes this app's settings"`); `notes` — active alerts/notices (informational: a
@@ -988,6 +1006,41 @@ For the per-command view (what each condition blocks, and why) use `GET /pump/co
 self-test passed, `0x0040` therapy-ready, `0x0400` cassette-change mode, `0x0800` boot.
 
 If no `pumpStatus` has ever arrived: `ready` is `"NOT READY: no pumpStatus yet"` and the status fields are null.
+
+#### `GET /pump/activity`
+
+What the app's **activity line** (under the bottom buttons) and its **failure alert** show: the commands
+running now, the recent ones with their results, and the last failure in plain words. Every pump command
+goes through one path, so commands sent over REST show here (and on the phone) too. No pump I/O.
+
+- `line` — the activity line as the app shows it: the running command(s) (`"startBasal 0x8100: sent,
+  waiting for the pump"`), then the last result for 8 s (`"… accepted"`, `"… refused: …"`, `"… no answer:
+  …"`, `"… not sent: …"`), then `"No command running · last: … (2 min ago)"`.
+- `running`, `last`, `recent` (newest last, up to 30) — entries with `name`, `opcode`, `result`
+  (`RUNNING`, `ACCEPTED`, `ANSWERED`, `REFUSED`, `NO_ANSWER`, `NOT_SENT`, `DONE`, `FAILED`), `detail`,
+  `text`, `startedAtMs`, `finishedAtMs`. Arms and same-link re-arms are entries too (`"re-arm"`), including
+  a restart signal that was not repeated (`"not repeated (…)"`).
+- `alert` — the failure the phone shows as an alert, or null: `kind` (`NACK`, `NO_ANSWER`, `NOT_SENT`,
+  `APP`, `REARM`), `title`, `plain` (why, in plain words, and what to do next), `pumpMessage` (for a
+  refusal: `"Pump rejected the command. (5101)"`, the code in decimal), `technical`, `action` (the app
+  action it belongs to, e.g. `"basal"`), `atMs`. It stays until **OK** on the phone.
+- `commandPath`, `commandPathDetail` — as in `GET /pump/state`.
+
+```json
+{
+  "line": "startBasal 0x8100: refused: The pump does not allow this command in its current state (…)",
+  "running": [],
+  "last": {"id": 41, "name": "startBasal", "opcode": "0x8100", "result": "REFUSED", "detail": "The pump does not allow …",
+           "text": "startBasal 0x8100: refused: …", "startedAtMs": 1764790000000, "finishedAtMs": 1764790000900},
+  "recent": ["…"],
+  "alert": {"id": 42, "kind": "NACK", "title": "Pump refused startBasal",
+            "plain": "The pump does not allow this command in its current state (…). Change the pump's state first; sending it again as it is will not help.",
+            "pumpMessage": "Pump rejected the command. (5101)",
+            "technical": "pump refused 0x8100: not valid in this state/step (0x13ED NackBadSequence, next therapy number 0x6A7C)",
+            "action": "basal", "atMs": 1764790000901},
+  "commandPath": "PROVEN", "commandPathDetail": "proven (a command was answered)"
+}
+```
 
 ### 5.7 Commands (sealed)
 
@@ -1077,8 +1130,12 @@ without sending (`outcome:"NOT_SENT"`); the pump itself would answer `0x13ED` an
 
 When accepted (`0x0D80`) **the pump reboots**: the alarm clears, `resetCount` +1, status `seq` restarts,
 configuration / reservoir / cassetteAge / prime-done are kept, and the attached cassette self-tests by
-itself (~10 s → `0x007B`). The bridge then re-arms on the existing link automatically (watch
-`commandPath` in `GET /pump/state`). **Basal is not resumed**: verify (`0x800F` → `01`) and
+itself (~10 s → `0x007B`). `commandPath` goes to `AWAITING_REBOOT` at once (therapy held); the bridge
+re-arms on the existing link once the restart is seen, or after 30 s with no restart (watch
+`commandPath` in `GET /pump/state`). **It is sent once per alarm**: while the pump restarts it keeps
+reporting the alarm and byte 90 = 1, but a second `alarmReset` is refused without sending
+(`outcome:"NOT_SENT"`, "an alarm reset was already sent … it is sent once per alarm") until the restart
+is seen or 60 s pass. An `alarmReset` whose answer was lost counts as sent. **Basal is not resumed**: verify (`0x800F` → `01`) and
 `startBasal` when `GET /pump/ready` says `canDeliver`. Details: [Setup and recovery §6.2](../driver/setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion).
 
 ```bash
@@ -1791,7 +1848,7 @@ resent"`) or an unsendable command (`"not sent: …"`) is `ok: false`.
 | `POST /pump/cassette-volume?units=290` (or `volumeUe2=`) | `adjustStartingCassetteVolume 0x8002`, `u16` 0.01 U | 0.01–300.00 U; refused when a fill would be | **Correct volume** |
 | `POST /pump/clear-alert?mask=0040` | `clearPumpAlert 0x0400` + `u16` mask | `mask` is hex, `0x0001`–`0xFFFF` | **Clear** on an alert banner, Pump tools |
 | `POST /pump/clear-notice?mask=0010` | `clearPumpNotice 0x0402` + `u16` mask | as above | **Clear** on a notice banner, Pump tools |
-| `POST /pump/rearm` | arm on the existing link with the stored key, then a read-only log read | for a restart whose automatic re-arm failed | **Re-arm now**, Pump tools |
+| `POST /pump/rearm` | arm on the existing link with the stored key, then a read-only log read | for a restart whose automatic re-arm failed, or a path left `REARM_FAILED`; waits for an automatic re-arm that is still running instead of arming twice; when the read goes unanswered the app re-arms once more by itself before answering | **Re-arm now**, Pump tools, **Reconnect** |
 
 ```bash
 curl -s -X POST "http://127.0.0.1:8090/pump/battery-change"
@@ -1872,8 +1929,8 @@ curl -s -X POST $BASE/disconnect
 
 Notes:
 
-- The pump only advertises in short windows. `connect` will fail if the window closed; hold the
-  button again and retry.
+- In pairing mode the pump advertises for a limited time. If `connect` fails during pairing, put it in
+  pairing mode again and retry. Once bonded, reconnecting needs no scan and no button press.
 - If the pump is still bonded to another phone or the vendor's app, it may refuse this bond, and the old
   bond must be removed on that device.
 - A wrong LTSS yields `armed:false` (the frames never decrypt), not a false success. Nothing is left
@@ -1994,7 +2051,7 @@ curl -s -X POST $BASE/settings/configure            # only if verify answered 00
 | `409` from `/pump/raw-wire` | Add `confirm=true`; without it nothing is written. |
 | `410` from `/command` | Retired route; use `/pump/command`, `/pump/command-token` or `/pump/raw-wire`. |
 | Bonding prompt never appears | Subscribe to a protected characteristic (or `POST /subscribe-all`) to trigger it; `POST /pin` supplies the label PIN. |
-| Pump advertises then disappears | It advertises only in windows; hold its button again. Its address rotates (RPA) — resolve by name/manufacturer data, not by address. |
+| Pump advertises then disappears | During pairing it advertises for a limited time; put it in pairing mode again. A connected pump does not advertise. A bonded pump needs no scan: `POST /setup/reconnect` connects to its remembered address. Its advertising address rotates (RPA) — find it by name/manufacturer data, not by address. |
 | `arm` reports a **previous** session salt / `armed:true` then `GET /pump/state` says `armed:false` | The app restarted (reinstall/update) under a live pump link and attached to the inherited link; the pump kept serving the old session. Fixed: `/connect` recycles the inherited link on the first connect after a process start, session state is reset at every boundary, and `arm` only reports success after a sealed `pumpStatus` arrives. If you still see it: `POST /disconnect`, `POST /connect`, then arm. |
 | NACK `0x13EE` on a bolus (`0x8400`) | **Range check failed, not the delivery gate.** The pump rejected an argument outside its limits — most often `normalBolus_UE2` (bytes 4–5) above the max bolus. The NACK's `debugValue1` is the offending value and `debugValue3` the limit (measured: 2560 vs 600 = 25.60 U over the 6.00 U max). Correct the payload; `verifyTherapySettings` does not change it. |
 | A "0.1 U" bolus is refused `0x13EE` | Byte-offset trap: `normalBolus_UE2` is **bytes 4–5**. `…00000A00…` writes `0x0A00 = 2560` = 25.60 U, which the pump refuses as over max bolus; 0.10 U is `0A 00` at bytes 4–5 — see the payload table in [Delivery](../driver/delivery.md#bolus-payload-0x8400). The corrected value is accepted with `0x8480` and the pump log records `deliveredVolume = 10`. |

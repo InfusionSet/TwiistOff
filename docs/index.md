@@ -1,8 +1,9 @@
 # TwiistOff documentation
 
 TwiistOff is a proof-of-concept driver and bench-testing app for the Sequel Twiist insulin pump. These
-docs cover two things: **using the app** on a bench, and **writing your own driver** from the protocol
-reference. Everything here was learned from one pump unit on an off-body saline bench.
+docs cover three things: **using the app** on a bench, **what a driver needs** from the pump (the protocol
+reference), and where the **real looping drivers** for AndroidAPS, Loop and Trio stand.
+Everything here was learned from one pump unit on an off-body saline bench.
 
 > **⚠️ Bench hardware only.** Never connect TwiistOff to a pump that is attached to a person. Saline or
 > water only. TwiistOff is not a medical device. Read the full safety and legal disclaimer in the
@@ -24,11 +25,11 @@ known unknown (**TBD**).
 | [REST API](using/rest-api.md) | Every route of the debug bridge with examples, error shapes and danger classes |
 | [Troubleshooting](using/troubleshooting.md) | Symptoms and fixes |
 
-## Writing a driver (protocol reference)
+## What a driver needs (protocol reference)
 
 | Page | What it covers |
 |------|----------------|
-| [How to write a driver](driver/index.md) | What you need first, and the order to build things in |
+| [What a driver needs](driver/index.md) | What any looping driver needs from the pump, layer by layer, and what it must hold first |
 | [BLE and session](driver/ble-and-session.md) | Advertising, GATT surface, bonding, arming, re-key / reboot / re-arm |
 | [Crypto and transport](driver/crypto-and-transport.md) | Key derivation, AES-CCM sealing, frame layout, numbering, therapy numbers, reply matching, NACKs |
 | [Status fields](driver/status-fields.md) | `pumpStatus`, `loopStatus`, `cgmStatus` byte maps and the per-bit pump state |
@@ -38,6 +39,18 @@ known unknown (**TBD**).
 | [History and log records](driver/history-log-records.md) | Reading the pump log and decoding its records |
 | [Command catalogue](driver/commands.md) | Every opcode with its family and verification state |
 | [State model](driver/state-model.md) | How TwiistOff models the pump: readiness, command path, gating |
+
+## Real looping drivers
+
+None is ready to loop; each is built to run on a bench with your own pump's key. The missing piece for everyone else is a way
+to get a pump's key (provisioning), not the drivers.
+
+| Page | What it covers |
+|------|----------------|
+| [Overview](drivers/index.md) | The drivers, where their code is, and what stands in the way |
+| [AndroidAPS](drivers/androidaps.md) | The AndroidAPS driver: state, what works, what is stubbed, building it |
+| [Loop](drivers/loop.md) | The Loop driver: the iOS pump kit TwiistKit |
+| [Trio](drivers/trio.md) | Trio support through TwiistKit, after its first pass |
 
 ## Conventions
 

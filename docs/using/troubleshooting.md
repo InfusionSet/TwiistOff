@@ -11,13 +11,14 @@ errors and traps are in [REST API §7](rest-api.md#7-errors-traps-and-gotchas).
 | Symptom | Cause / fix |
 |---|---|
 | Pump not in the scan | It does not advertise until the physical reset (cassette off, battery out and back in); it can take tens of seconds to appear. Redo the reset, then scan; check Bluetooth permission. On an already-paired pump a ~5 s button hold re-opens advertising. |
-| Connect fails | The advertising window closed, or another peer holds the link. Reset again, or unpair the old phone (the pump drops its old bond on a pairing reset). |
+| Connect fails | During pairing: the pairing window closed, or another peer holds the link. Reset again, or unpair the old phone (the pump drops its old bond on a pairing reset). Once bonded: tap **Reconnect** (it connects to the bonded address, no scan or button needed); check the pump is in range and not connected to another phone. |
 | No PIN dialog | The Bond block / `POST /setup/bond` starts pairing; the pump's "insufficient authentication" refusal is what triggers it. The PIN is the 6-digit value on the pump label. |
 | Bond fails with "peer removed pairing information" | The pump performed a pairing reset (expected). Remove TwiistOff's old Android bond, then bond again. |
 | Registration stage stays blocked | By design: registration needs the official app. Skip it for an already-registered pump; it never blocks arming once a key is present. |
 | Arm fails: "MTU" | Granted ATT MTU is not 247; reconnect (or `POST /mtu?value=247`). |
 | Arm fails: "handshake not confirmed" | Wrong key for this unit, a stale link, or new session material: disconnect → connect → arm. Nothing is left armed. |
-| Commands suddenly unanswered, status still arrives | The pump rebooted (after `alarmReset`, or on its own); the old session no longer answers commands. TwiistOff re-arms automatically on the same link — watch `commandPath` in `GET /pump/state`; if it shows `REARM_FAILED`, `POST /pump/arm` with an empty body. |
+| Commands suddenly unanswered, status still arrives | The pump rebooted (after `alarmReset`, or on its own); the old session no longer answers commands. TwiistOff re-arms once on the same link by itself, and once more if a command still goes unanswered; the activity line under the bottom buttons shows it. If `commandPath` (in `GET /pump/state`) shows `REARM_FAILED`, press **Reconnect** (or `POST /setup/reconnect`): it re-arms on the same link even when the link is up, and checks the pump answers. |
+| A command failed and the phone said why | The alert names the reason in plain words: a refusal by the pump (with the pump's own message, e.g. "Pump rejected the command. (5101)"), no answer ("it may or may not have run; not resent": check status and History before sending again), or the app holding it back (which condition, and what to do). The same text is in `GET /pump/activity`. |
 
 ## Cassette, prime and delivery
 

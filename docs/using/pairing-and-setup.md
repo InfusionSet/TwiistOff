@@ -8,7 +8,7 @@ TwiistOff session**, including the part that happens outside TwiistOff (registra
 that are still unknown.
 
 Related: [Bonding and export](bonding-and-export.md) · [Bench testing](bench-testing.md) ·
-[REST API](rest-api.md) · [How to write a driver](../driver/index.md).
+[REST API](rest-api.md) · [What a driver needs](../driver/index.md).
 
 ---
 
@@ -16,7 +16,7 @@ Related: [Bonding and export](bonding-and-export.md) · [Bench testing](bench-te
 
 | Stage | TwiistOff | Evidence / note |
 |---|---|---|
-| Enter pairing mode | 👤 **you do it physically** | Cassette off + battery reset (power cycle); see §2. A button hold only opens a later advertising window. |
+| Enter pairing mode | 👤 **you do it physically** | Cassette off + battery reset (power cycle); see §2. A button hold only opens an advertising window; it does not start pairing. |
 | Scan + connect | ✅ | Pump appears in the scan (often tens of seconds after the scan starts); serial-shaped name / company ID `0x026B`. |
 | Bond (label PIN) | ✅ | LE Secure Connections Passkey Entry; ~7-8 s OS-level pairing. Verified live from the bridge 2026-11-27. |
 | **Registration (LTSS + replacement blob)** | ❌ **external** | Done by the vendor's app and service, which issue the pump a signed credential blob and its key (LTSS). TwiistOff has no network path and must not be given cloud credentials. The stage is shown as an external BLOCKED step with the reason. |
@@ -53,8 +53,9 @@ Entering pairing mode has four visible signs:
    pairing information.
 
 So: **remove the cassette, then remove/reinsert the battery**. The pump boots into its
-pairing/onboarding state, self-tests, and only then advertises. A plain button hold is how you open a
-later advertising window on an already-paired pump (after a link drop), not how the full setup starts.
+pairing/onboarding state, self-tests, and only then advertises. A plain button hold opens an advertising
+window on an already-paired pump, but it is not how the full setup starts. After a link drop a bonded
+phone reconnects to the pump directly, with no scan and no button press (§7).
 
 **Materials / physical steps:**
 

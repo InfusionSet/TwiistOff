@@ -14,7 +14,9 @@ import kotlinx.coroutines.launch
  *
  * This is link set-up only. A run connects (bonded address first, a scan only if that fails), records the
  * registration decision for an already-registered pump, arms with the stored key (the arm requests MTU
- * 247 itself), waits for a sealed `pumpStatus` and reads the readiness verdict. It sends nothing that
+ * 247 itself), waits for a sealed `pumpStatus`, proves the command path with one read-only command and
+ * reads the readiness verdict. A link that is up and armed but whose command path is held (a restart, a
+ * command left unanswered) is re-armed on the same link: "connected" is not "ready" until the pump answers. It sends nothing that
  * changes delivery or settings: a running basal, a temp basal or an alarm on the pump is observed, never
  * touched. If the first status shows an unconfigured or unprimed pump, [State.needsSetUp] says so and the
  * app hands over to the set-up wizard.
@@ -109,6 +111,12 @@ class AutoReconnect(
         /** Arm with the stored key. */
         suspend fun arm(): Result<String>
 
+        /** Re-arm on the existing link with the stored key and prove the path (the path is held). */
+        suspend fun rearm(): Result<String> = Result.success("not needed")
+
+        /** One read-only command must be answered (re-arming once more by itself if it is not). */
+        suspend fun provePath(): Result<String> = Result.success("not needed")
+
         /** Wait for a decoded `pumpStatus`; true when one is in. */
         suspend fun awaitStatus(timeoutMs: Long): Boolean
 
@@ -144,6 +152,10 @@ class AutoReconnect(
         val pairingRequested: Boolean = false,
         /** Why the start-up reconnect turned itself off, when it did; blank otherwise. */
         val offReason: String = "",
+        /** The armed session's command path is held (a restart, an unanswered command, a failed re-arm). */
+        val pathHeld: Boolean = false,
+        /** A command was answered on the armed session. */
+        val pathProven: Boolean = true,
     )
 
     /** How a failed attempt counts. */
@@ -156,6 +168,12 @@ class AutoReconnect(
 
         /** Looks like an invalid state (the stored key was not accepted); invalid when the next try sees it again. */
         INVALID_IF_REPEATED,
+
+        /**
+         * The pump does not answer commands after a re-arm (and the one extra re-arm): stop and say so. A
+         * retry would only stack more arms on the same link.
+         */
+        FINAL,
     }
 
     data class Failure(val kind: FailureKind, val reason: String)
@@ -226,10 +244,17 @@ class AutoReconnect(
             )
             val failure = attemptOnce() ?: return
             val error = failure.reason
+            if (failure.kind == FailureKind.FINAL) {
+                _state.value = _state.value.copy(
+                    phase = Phase.FAILED, stage = null, lastError = error, finishedAtMs = clock(),
+                    detail = "Connected, but $error",
+                )
+                return
+            }
             val invalid = when (failure.kind) {
                 FailureKind.INVALID_STATE -> true
                 FailureKind.INVALID_IF_REPEATED -> suspect?.kind == FailureKind.INVALID_IF_REPEATED
-                FailureKind.TRANSIENT -> false
+                FailureKind.TRANSIENT, FailureKind.FINAL -> false
             }
             suspect = failure
             if (invalid) {
@@ -278,6 +303,11 @@ class AutoReconnect(
         if (!s.armed) {
             stage(Stage.ARM, Phase.ARMING, "Arming with the stored key")
             steps.arm().onFailure { return failed(it.message, "arm failed") }
+        } else if (s.pathHeld) {
+            // The link is up and armed, but commands are not answered (a restart, an unanswered command):
+            // re-arm on this link and prove the path, instead of reporting ready.
+            stage(Stage.ARM, Phase.ARMING, "Re-arming on the same link: the pump is not answering commands")
+            steps.rearm().onFailure { return Failure(FailureKind.FINAL, "the re-arm did not bring the pump's answers back: ${it.message}") }
         }
         done(Stage.ARM)
         stage(Stage.STATUS, Phase.AWAITING_STATUS, "Waiting for the pump's status")
@@ -285,6 +315,10 @@ class AutoReconnect(
             return failed(null, "armed, but no pump status arrived within ${STATUS_TIMEOUT_MS / 1000} s")
         }
         done(Stage.STATUS)
+        if (!steps.snapshot().pathProven) {
+            stage(Stage.READY, Phase.AWAITING_STATUS, "Checking the pump answers commands (one read-only log read)")
+            steps.provePath().onFailure { return Failure(FailureKind.FINAL, "the pump does not answer commands: ${it.message}") }
+        }
         stage(Stage.READY, Phase.AWAITING_STATUS, "Reading readiness")
         val verdict = steps.readiness()
         val needsSetUp = steps.needsSetUp()

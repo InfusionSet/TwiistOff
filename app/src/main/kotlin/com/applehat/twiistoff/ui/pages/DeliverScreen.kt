@@ -53,12 +53,12 @@ fun DeliverScreen(vm: MainViewModel) {
     val maxBolusUe2 = vm.settings.current().maxBolusUe2
     val maxBolusU = maxBolusUe2 / 100.0
 
-    val amount = units.toDoubleOrNull()
+    // The amount in 0.01 U steps, rounded half-up: what is checked, confirmed and sent is the same number.
+    val amountUe2 = BolusPayload.unitsToUe2(units)
+    val amount = amountUe2?.let { it / 100.0 }
     val amountProblem = when {
-        amount == null -> "Enter a number of units"
-        amount <= 0.0 -> "Amount must be greater than 0"
-        amount > maxBolusU -> "Above the max bolus (%.2f U)".format(maxBolusU)
-        else -> null
+        amountUe2 == null -> "Enter a number of units"
+        else -> BolusPayload.amountProblem(amountUe2, maxBolusUe2)
     }
 
     // Periodic tick so the stale-status gate re-evaluates even if the pump stops pushing status.
@@ -126,13 +126,13 @@ fun DeliverScreen(vm: MainViewModel) {
         }
     }
 
-    if (confirm && amount != null) {
+    if (confirm && amount != null && amountUe2 != null) {
         BenchConfirmSheet(
             action = "Deliver %.2f U bolus (0x8400)".format(amount),
             detail = "The pump will deliver this amount. Bench / saline only.",
             onConfirm = {
                 confirm = false
-                vm.pumpCommand(0x8400, BolusPayload.hex(units))
+                vm.pumpCommand(0x8400, BolusPayload.buildUe2(amountUe2).joinToString("") { "%02X".format(it) })
             },
             onDismiss = { confirm = false },
         )

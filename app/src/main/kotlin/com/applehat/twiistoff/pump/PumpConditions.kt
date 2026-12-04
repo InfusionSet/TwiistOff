@@ -103,7 +103,8 @@ object PumpConditions {
         ALARM_SOUNDING(Severity.WARNING, Recovery.ALARM, emptySet()),
         ALERT(Severity.WARNING, null, emptySet()),
         NOTICE(Severity.INFO, null, emptySet()),
-        BASAL_STOPPED(Severity.WARNING, null, emptySet()),
+        /** The pump refuses a bolus and a temp basal (`0x13ED`) while basal is stopped; startBasal first. */
+        BASAL_STOPPED(Severity.WARNING, null, setOf(CommandClass.BOLUS, CommandClass.TEMP_BASAL)),
         ZERO_TEMP_BASAL(Severity.WARNING, null, emptySet()),
         BATTERY_LOW(Severity.WARNING, null, emptySet()),
         RESERVOIR_LOW(Severity.WARNING, null, emptySet()),
@@ -165,8 +166,12 @@ object PumpConditions {
         }
         if (s.commandPath.blocksTherapy) {
             out += Active(
-                Condition.COMMAND_PATH_HELD, "Pump restarted: " + s.commandPath.label,
-                if (s.commandPath == CommandPath.REARM_FAILED) "Use the Re-arm wizard (stored key, same link) or reconnect." else "Wait: the app re-arms on the same link by itself.",
+                Condition.COMMAND_PATH_HELD, "Commands held: " + s.commandPath.label,
+                when (s.commandPath) {
+                    CommandPath.REARM_FAILED -> "Press Reconnect (it re-arms on the same link and checks the pump answers), or use the Re-arm wizard."
+                    CommandPath.AWAITING_REBOOT -> "Wait: the pump is restarting; the app re-arms on the same link once it has."
+                    else -> "Wait: the app re-arms on the same link by itself."
+                },
             )
         }
         val age = s.lastStatusAtMs?.let { input.nowMs - it }
@@ -253,7 +258,7 @@ object PumpConditions {
                 "Stop it before setting another.",
             )
         } else if ((s.basalRateUe2 ?: 0) == 0 && out.none { it.severity == Severity.BLOCKING }) {
-            out += Active(Condition.BASAL_STOPPED, "Basal stopped: the pump is not delivering", "Resume basal (Pump Menu or Deliver).")
+            out += Active(Condition.BASAL_STOPPED, "Basal stopped: the pump is not delivering", "Resume basal (Pump Menu or Deliver); the pump refuses a bolus or a temp basal until then.")
         }
         val alertsOther = (s.alertBits ?: 0) and REATTACH_ALERT_MASK.inv()
         if (alertsOther != 0) {

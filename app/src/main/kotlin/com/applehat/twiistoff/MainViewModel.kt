@@ -70,6 +70,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _pumpResult = MutableStateFlow<String?>(null)
     val pumpResult: StateFlow<String?> = _pumpResult.asStateFlow()
 
+    // ---- Command activity line + failure alert (one tracker for the app and REST) --------------
+
+    /** Commands running now (the activity line under the bottom buttons). */
+    val activityRunning: StateFlow<List<com.applehat.twiistoff.pump.CommandActivity.Entry>> = pumpLink.activity.running
+
+    /** Finished commands, newest last. */
+    val activityRecent: StateFlow<List<com.applehat.twiistoff.pump.CommandActivity.Entry>> = pumpLink.activity.recent
+
+    /** The failure to show as an alert, in plain words; null when none. */
+    val activityAlert: StateFlow<com.applehat.twiistoff.pump.CommandActivity.Alert?> = pumpLink.activity.alert
+
+    fun dismissAlert(id: Long) = pumpLink.activity.dismiss(id)
+
     fun storedLtss(): String = ble.prefs.ltss
 
     // ---- Automatic reconnect (start-up; the same runner as POST /setup/reconnect) ------------

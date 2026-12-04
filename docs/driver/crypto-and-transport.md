@@ -57,6 +57,10 @@ There are two command families. They differ in exactly one way:
   number is bytes 2–3, not the last two bytes (those are the bolus id).
 - **Every refused (NACKed) therapy-number-bearing command rotates the expected number.** Take the
   next one from the NACK (bytes 4–5, below), not from the last accepted response or an older status.
+- **Only these carry the next number:** status bytes 12–13, the reply to a therapy-numbered command
+  (bytes 2–3), and a NACK (bytes 4–5). A Simple command's reply never does: its bytes 2–3 are its own
+  fields (a `getLogRecord` reply's record data). Taking them as the next number gets the next therapy
+  command refused with `0x13F4` `NackRejectTherapyNumber`.
 - Which messages carry the prefix follows the message class (therapy vs simple command id), **not** the `0x8xxx`/`0x0xxx` split: `alarmReset 0x0D00`, `silenceAlarms 0x0700` and
   `clearPumpNotice 0x0402` are therapy-numbered although they are `0x0xxx`.
 - Sending a Simple command through the "prepend the token" path corrupts it.

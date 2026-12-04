@@ -30,7 +30,7 @@ provisioning blob written by TwiistOff has never been adopted by the pump.
 | Pump reboot → automatic same-link re-arm → command path proven before therapy | ✅ Verified | triggered by the `e5332023` re-key notification or the status-stream restart. [BLE and session §2.1](driver/ble-and-session.md#21-re-key-reboot-and-re-arm) |
 | Decode `pumpStatus` (per-bit pump state, reservoir, battery, self-test, alarms/alerts/notices, basal, temp basal, bolus progress, clock, alarm-reset flag, audio flags) | ✅ Verified (most fields) | byte 91 decoded as alert / urgent alert / alarm audio. [Status fields](driver/status-fields.md) |
 | Decode `loopStatus` (27 bytes) and the `e5332001` RIS version block | ✅ Verified | every `loopStatus` offset known; its middle fields were only ever seen at 0 (loop off). [Status fields](driver/status-fields.md#loopstatus-layout-0x8705) |
-| Alarm, alert and notice bits: names, Twiist titles and display ids | ✅ Mapped | every bit mapped; raised live so far: alarms 6 and 8, alerts 0, 3 and 6, notices 1 and 4. [Alarms, alerts and NACKs](driver/alarms-and-nacks.md) |
+| Alarm, alert and notice bits: names, Twiist titles and display ids | ✅ Mapped | every bit mapped; raised live so far: alarms 6 and 8, alerts 0, 3, 4 and 6, notices 1 and 4. [Alarms, alerts and NACKs](driver/alarms-and-nacks.md) |
 | Extended-bolus status block, `configurationState` per-bit meaning, `closedLoopLocked` reason bits (byte 45) | ⛔ TBD | offsets known, meanings not confirmed |
 | Fresh pair → cassette → fill → prime → configure → basal | ✅ Verified | the cassette set-up wizard walks it, with **Configure pump** (all 20 settings writes) as one step. [Setup and recovery §6.0–6.1](driver/setup-and-recovery.md#61-fresh-pair--running) |
 | Cassette removal / occlusion recovery **without re-prime** | ✅ Verified | the alarm recovery wizard offers the same-cassette / new-cassette choice. [Setup and recovery §6.2–6.3](driver/setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion) |
@@ -39,9 +39,9 @@ provisioning blob written by TwiistOff has never been adopted by the pump.
 | Temp basal percent `0x8101` | ✅ Verified | 0–200 %; 201 % and above refused `0x13EE` |
 | Basal start (`0x800F` verify → `0x8100`) + stop `0x8103` + resume | ✅ Verified | |
 | Extended / dual bolus | ⛔ TBD | start path not mapped; only the stop opcode is known |
-| Cannula fill `0x820A` | 🧪 Identified | Payload known; not yet sent by TwiistOff on the bench |
-| Stop cannula fill `0x8202` | 🧪 Identified | never accepted on the bench |
-| Settings writes (all 20: patterns, delivery limits, insulin model, closed loop, alerts, audio, CGM, loop targets) | ✅ Verified | one Configure run, or one setting at a time; checked with `verifyTherapySettings`. Settings export / import moves the app's copy between phones. [Setup and recovery §6.0](driver/setup-and-recovery.md#60-configure-the-20-settings-writes) |
+| Cannula fill `0x820A` | ✅ Verified | 0.10 U and 0.70 U filled on the bench; the pump caps a fill at 0.70 U. [Commands](driver/commands.md) |
+| Stop cannula fill `0x8202` | ✅ Verified | stopped a 0.70 U fill at 0.11 U; accepted as a no-op when nothing runs |
+| Settings writes (all 20: patterns, delivery limits, insulin model, closed loop, alerts, audio, CGM, loop targets) | ✅ Verified | one Configure run, or one setting at a time; checked with `verifyTherapySettings`. While basal runs the pump refuses the delivery-limits write `0x800A` (the others land), so a Configure on a delivering pump reports that one refusal; with basal stopped it is accepted. Settings export / import moves the app's copy between phones. [Setup and recovery §6.0](driver/setup-and-recovery.md#60-configure-the-20-settings-writes) |
 | `alarmReset 0x0D00` | ✅ Verified | restarts the pump; only while a resettable alarm is active |
 | `silenceAlarms 0x0700` | 🧪 Identified | payload = therapy number only; sent that way by TwiistOff (alarm wizard, Pump tools, `/pump/silence`) but not yet sent on the bench |
 | `0x0E00`–`0x0E02` acknowledge notification audio | unsupported | refused by the pump as invalid; TwiistOff never sends them |
@@ -54,6 +54,18 @@ provisioning blob written by TwiistOff has never been adopted by the pump.
 | Provisioning-blob write | 🟡 Partial | acknowledged (armed and in pairing mode) and reads back in full, but **not adopted** |
 | Provisioning end to end (blob adoption, blob-to-pump binding) | ⛔ TBD | open |
 | Firmware update | out of scope | not a driver surface |
+
+## Real looping drivers
+
+| Driver | State | Notes |
+|--------|-------|-------|
+| [AndroidAPS](drivers/androidaps.md) | Pass 1 in progress | not ready to loop |
+| [Loop](drivers/loop.md) | Pass 1 in progress | not ready to loop; the driver is the iOS pump kit TwiistKit |
+| [Trio](drivers/trio.md) | Not started | will use TwiistKit; comes after the first TwiistKit pass |
+
+Each started driver is built to run for bench debugging with your own pump's key (LTSS). What stops anyone else
+from using one is the key, not the driver: see the provisioning rows above.
+[Real looping drivers](drivers/index.md) has the details.
 
 ## Open questions (protocol)
 

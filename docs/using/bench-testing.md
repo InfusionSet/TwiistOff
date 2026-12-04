@@ -99,7 +99,7 @@ Work top-down. Stop at the first failure and export.
 | 9b | Temp basal set + cancel (saline) | Adjust page temp basal (or `POST /pump/temp-basal?rate=0.5&duration=30`): status shows 0.50 U/h, 30/30 min, modifier 0; `POST /pump/temp-basal/stop` returns status to the programmed rate. A second set while one runs must be refused (cancel first). | **delivery** |
 | 10 | Bolus + stop (saline) | Requested/delivered match; STOP stops early | **delivery** |
 | 11 | Closed-loop flag toggle | Adjust → Loop ON / OFF (`setClosedLoop 0x8009`); record status bytes 44–45 each way — this A/B is exactly what is missing to confirm the flag. Leave **off** when done | low |
-| 12 | Reconnect after link drop | Button-hold → re-advertise → re-arm → numbering recovers | none |
+| 12 | Reconnect after link drop | Reconnect to the bonded address (no scan, no button) → re-arm → numbering recovers | none |
 
 Amounts, CRCs and field offsets that TwiistOff already pins in unit tests do not need to be
 re-derived — but a second pump confirming the same bytes / behaviour is gold. In particular
@@ -166,7 +166,7 @@ channel you both agree on.
 
 | Doc | Contents |
 |-----|----------|
-| [How to write a driver](../driver/index.md) | Full wire reference (GATT, crypto, framing, status, settings, delivery, history, opcodes) |
+| [What a driver needs](../driver/index.md) | Full wire reference (GATT, crypto, framing, status, settings, delivery, history, opcodes) |
 | [Bonding and export](bonding-and-export.md) | On-phone bonding and session export |
 | [Self-diagnosis](self-diagnosis.md) | Ordered pass/fail walk of the whole control path |
 | [Status](../status.md) | Status board and open questions |

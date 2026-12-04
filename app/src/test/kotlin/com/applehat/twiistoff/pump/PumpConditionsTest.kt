@@ -162,6 +162,19 @@ class PumpConditionsTest {
     }
 
     @Test
+    fun `basal stopped blocks a bolus and a temp basal, which the pump refuses, but not start basal`() {
+        val r = eval(state(basal = 0))
+        assertTrue(r.has(Condition.BASAL_STOPPED))
+        assertFalse(r.allows(CommandClass.BOLUS))
+        assertFalse(r.allows(CommandClass.TEMP_BASAL))
+        assertTrue(r.allows(CommandClass.START_BASAL))
+        assertTrue(r.allows(CommandClass.SETTINGS_WRITE))
+        assertTrue(r.allows(CommandClass.STOP))
+        assertTrue(r.blocking.isEmpty())
+        assertTrue(r.refusal(CommandClass.BOLUS)!!.contains("Basal stopped"))
+    }
+
+    @Test
     fun `not armed without a stored key points at the new-phone wizard`() {
         val r = eval(state(armed = false), ltss = false)
         assertTrue(r.has(Condition.NO_KEY))

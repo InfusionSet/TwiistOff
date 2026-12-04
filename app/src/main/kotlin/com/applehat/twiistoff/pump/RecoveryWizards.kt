@@ -146,15 +146,21 @@ object RecoveryWizards {
             what + if (sounding) " The pump is sounding the alarm." else "",
             if (sounding) listOf(Act.SILENCE) else emptyList(),
         )
+        // The pump keeps reporting the alarm (and byte 90 = 1) until it has restarted: a reset that was sent
+        // is not offered again (a second one only lands in the restart window).
+        val restarting = s.commandPath == CommandPath.AWAITING_REBOOT || s.commandPath.rearmUnderway
         steps += Step(
             "Reset the alarm (the pump restarts)",
             when {
                 alarm == 0 -> StepState.DONE
+                restarting -> StepState.WAIT
                 s.alarmResetSupported == true -> StepState.NOW
                 else -> StepState.NOW
             },
             when {
                 alarm == 0 -> "Done."
+                restarting -> "Alarm reset sent: the pump is restarting. The app re-arms on the same link once it has; " +
+                    "the reset is not sent twice."
                 s.alarmResetSupported == true ->
                     "Once the cause is fixed: Reset the alarm (alarmReset 0x0D00). The pump restarts, keeps its settings, " +
                         "reservoir record and prime, and self-tests the attached cassette."
@@ -162,7 +168,7 @@ object RecoveryWizards {
                     "change: use the Battery change wizard."
             },
             when {
-                alarm == 0 -> emptyList()
+                alarm == 0 || restarting -> emptyList()
                 s.alarmResetSupported == true -> listOf(Act.ALARM_RESET)
                 else -> listOf(Act.OPEN_BATTERY_WIZARD)
             },
@@ -329,6 +335,7 @@ object RecoveryWizards {
                     "the cassette).",
             when {
                 !inMode -> emptyList()
+                s.commandPath == CommandPath.AWAITING_REBOOT || s.commandPath.rearmUnderway -> emptyList()
                 alarm != 0 && s.alarmResetSupported == true -> listOf(Act.ALARM_RESET, Act.OPEN_ALARM_WIZARD)
                 else -> listOf(Act.OPEN_BATTERY_WIZARD)
             },
@@ -380,12 +387,15 @@ object RecoveryWizards {
             "Re-arm on the same link",
             when {
                 p == CommandPath.REARM_FAILED -> StepState.NOW
-                p == CommandPath.REBOOTED || p == CommandPath.REARMING || p == CommandPath.UNPROVEN_AFTER_REARM -> StepState.WAIT
+                p == CommandPath.AWAITING_REBOOT || p.rearmUnderway -> StepState.WAIT
                 i.state.armed -> StepState.DONE
                 else -> StepState.LATER
             },
             when (p) {
-                CommandPath.REARM_FAILED -> "The automatic re-arm failed. Re-arm now (stored key, no reconnect), or reconnect."
+                CommandPath.REARM_FAILED -> "The pump does not answer commands after the automatic re-arm. Re-arm now " +
+                    "(stored key, no reconnect), or reconnect."
+                CommandPath.AWAITING_REBOOT -> "The pump is restarting after the alarm reset; the app then re-arms on this link once."
+                CommandPath.UNANSWERED -> "A command went unanswered: the app re-arms on this link once by itself."
                 CommandPath.REBOOTED, CommandPath.REARMING -> "The app re-arms on this link by itself (stored key)."
                 CommandPath.UNPROVEN_AFTER_REARM -> "Re-armed; proving the command path with a read-only log read."
                 else -> if (i.state.armed) "Armed; commands are answered." else "Not armed."

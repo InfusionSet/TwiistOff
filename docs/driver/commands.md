@@ -39,14 +39,14 @@ marked. The full configure write list (order, value lengths, what the verify rec
 | Opcode | Name | Notes |
 |--------|------|-------|
 | 0x8000 | `setPumpIdleAlertDuration` | verified; `u16 LE minutes` (15, 30 and 60 accepted; no known "off" value). The pump raised `pumpIdle` 15:00 after delivery stopped with 15 min set |
-| 0x8002 | `adjustStartingCassetteVolume` | `u16 LE` 0.01 U (0.01–300.00 U): corrects the starting volume of the attached cassette, e.g. after a same-cassette battery change when the reservoir shown is wrong. TwiistOff: **Correct volume** (Pump Menu, battery-change wizard), `POST /pump/cassette-volume` |
+| 0x8002 | `adjustStartingCassetteVolume` | verified; `u16 LE` 0.01 U (0.01–300.00 U). Sets the attached cassette's **starting (fill) volume**, not what is left: reservoir = starting volume − 10 U − delivered since the fill, and byte 40 (insulin %) follows. Accepted while basal runs, outside the cassette-change flow, with no restart; cassette age and the verify answer are unchanged. Use it after a battery change that keeps the cassette; sending the remaining amount would subtract the delivered insulin twice. TwiistOff: **Correct volume** (Pump Menu, battery-change wizard), `POST /pump/cassette-volume`; the value entered is sent as the starting volume |
 | 0x8003 | `setStartingCassetteVolume` | verified; 300 U = `0x7530`; the pump shows 10 U less than declared |
 | 0x8004 | `setLowInsulinAlert` | verified; `u16 LE` units × 100, **0 = off**, up to **100.00 U** (101 U and above refused `0x13EE`). `verifyTherapySettings` does not compare it (nor the walk-away timeout); TwiistOff keeps its record equal to the pump anyway |
 | 0x8005 / 0x8006 | `setMaxBasalRate` / `setMaxBolus` | identified, not yet sent (TwiistOff writes both limits with `0x800A`) |
 | 0x8007 | `setWalkawayTimeout` | verified; `u8 minutes`, 0 = off (5, 10 and 15 accepted). An on-pump alert: when the phone has been out of contact this long the pump raises alert bit 4 `noRemoteInterface` (409-0004) and keeps delivering; clear it with `clearPumpAlert` 0x0400 mask `0x0010` |
 | 0x8008 | `setOneButtonBolus` | verified; `u8` 0/1 |
 | 0x8009 | `setClosedLoop` | verified; `u8` 0/1. With the loop on, the pump doses by itself (below) |
-| 0x800A | `setDeliveryLimits` | verified; `u16` max basal (0.01 U/h), `u16` max bolus (0.01 U) |
+| 0x800A | `setDeliveryLimits` | verified; `u16` max basal (0.01 U/h), `u16` max bolus (0.01 U). **Refused `0x13ED` while basal runs**, even with unchanged values (the pump keeps its limits and verify still answers `01`); every other settings write is accepted while delivering. **Accepted once basal is stopped** (verify `01`): stopBasal → `0x800A` → verify → startBasal. TwiistOff writes the limits first in a configure, so a configure or rewrite on a delivering pump reports this one refusal |
 | 0x800B | `setTime` | verified; Therapy value = `u32 LE` pump UTC seconds (2008 epoch) + `i16 LE` timezone offset minutes, so the frame payload is 8 bytes with the therapy prefix |
 | 0x800C | `setInsulinModel` | verified; `u8`: **1 = rapid-acting adult curve, 0 = child curve** (the only two presets) |
 | 0x800D | `setGlucoseTargetPattern` | verified; 196 bytes: two blocks (low, then high) of 48 × mg/dL × 100, each followed by its CRC16 |
@@ -74,14 +74,15 @@ marked. The full configure write list (order, value lengths, what the verify rec
 | 0x8200 | `stopNormalBolus` | ✅ Verified | |
 | 0x8201 | `stopExtendedBolus` | 🧪 Identified | extended-bolus *start* is ⛔ TBD |
 | 0x8202 | `stopCannulaFillBolus` | ✅ Verified | therapy number only → `0x8282`; stops a running cannula fill (log `0x0060` = delivered, requested, id); a no-op when nothing runs |
-| 0x820A | `startCannulaFill` | 🧪 Identified (not yet sent on the bench) | Therapy |
+| 0x820A | `startCannulaFill` | ✅ Verified | therapy number + `u16` volume (0.01 U) + `u8` reason 0 → `0x828A`. **Maximum 0.70 U**: 0.71 U and above refused `0x13EE`. Logged `0x005F` at the start and `0x0061` at the end; stop it with `0x8202`. TwiistOff: `POST /setup/cannula-fill` |
 | 0x8400 | `performSimpleCorrectionBolusCalculator` | ✅ Verified | delivery |
 | 0x8401 | `performSimpleMealCalculator` | ✅ Verified | therapy number + 23 B: BG mg/dL×100, carbs (whole g), recommended, normal (delivered), extended, extended minutes, active insulin, target low, target high, calc time u32, override u8 → `0x8481` consumed, next, bolus id, **meal id** (the event id of the `0x007E` meal record), `0000` |
 | 0x8402–0x8403 | closed-loop calculator variants | ⛔ TBD | shapes known, behaviour unverified |
 | 0x8803 | `deleteMeal` | 🧪 Identified | not yet sent |
 | 0x8804 | `cassetteChange` | ✅ Verified | **therapy number only**; sets cassette-change mode (left only by a restart), clears prime-done / therapy-ready. TwiistOff refuses it while basal runs (stop basal first): **Change cassette…** on the cassette set-up page, Pump tools, `POST /pump/cassette-change` |
 | 0x8805 | `batteryChange` | 🟡 Partial | **therapy number only**; accepted once (reset the self-test). It is sent **before** a battery swap that keeps the cassette ([Setup and recovery §6.2](setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion)); the full pump-side effect is ⛔ TBD. Needs RIS messages 13.54 or later: on older firmware TwiistOff sends `0x8804` instead. Refused while basal runs. TwiistOff: the battery-change wizard, Pump tools, `POST /pump/battery-change` |
-| 0x8900–0x8904 | prime start/stop/complete/reset/tubing | ✅ Verified | `primeComplete 0x8902` is accepted only at priming state 3 (minimum volume met) |
+| 0x8900–0x8903 | prime start / stop / complete / reset | ✅ Verified | therapy number only each; `primeComplete 0x8902` is accepted only at priming state 3 (minimum volume met); `resetPrime 0x8903` clears prime-done |
+| 0x8904 | `primeTubingStart` | 🧪 Identified | re-prime the tubing, followed by `stopPrime` / `primeComplete`; not yet sent on the bench, and TwiistOff does not send it. Needs RIS messages 13.72 or later |
 
 ### Firmware gates
 

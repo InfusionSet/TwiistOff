@@ -51,11 +51,13 @@ they cannot drift apart. When you add a REST route, add its UI in the same chang
 
 | What | Where |
 |------|-------|
-| Protocol reference (writing a driver) | [docs/driver/](docs/driver/index.md) |
+| Protocol reference (what a driver needs) | [docs/driver/](docs/driver/index.md) |
 | Status and known unknowns | [docs/status.md](docs/status.md) |
+| Real looping drivers (AndroidAPS, Loop, Trio) | [docs/drivers/](docs/drivers/index.md) |
 | Crypto + frame codec | `crypto/`, `protocol/TwiistChannel.kt` |
 | Opcode / NACK / status tables | `protocol/ProtocolStatus.kt`, `protocol/PumpMessages.kt`, `protocol/EventTypes.kt` |
-| Session, commands, reboot re-arm | `pump/PumpLink.kt`, `pump/ReplyRouter.kt`, `pump/TherapyCommand.kt`, `pump/PumpReadiness.kt` |
+| Session, commands, reboot re-arm | `pump/PumpLink.kt`, `pump/ReplyRouter.kt`, `pump/TherapyCommand.kt`, `pump/PumpReadiness.kt`, `pump/RearmGuard.kt` (one re-arm per restart, one extra after an unanswered command, `alarmReset` once per alarm) |
+| Activity line and failure alerts | `pump/CommandActivity.kt` (tracker + plain-words failure text), `ui/components/ActivityLine.kt`; `GET /pump/activity` |
 | Setup stage machine (UI + REST share it) | `pump/PairingFlow.kt`, `pump/SetupRunner.kt` |
 | REST bridge | `bridge/RestBridge.kt` |
 

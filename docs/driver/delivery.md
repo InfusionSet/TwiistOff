@@ -10,7 +10,7 @@ All verified on an off-body saline bench. Amounts below are what the pump report
 | Command | Opcode | State | Notes |
 |---------|--------|-------|-------|
 | `startBasal` | 0x8100 | ✅ Verified | Therapy; therapy number + 42-byte record |
-| `stopBasal` | 0x8103 | ✅ Verified | drops basal to zero |
+| `stopBasal` | 0x8103 | ✅ Verified | drops basal to zero; also ends a running temp basal and stops a running bolus (see below) |
 | `temporaryOverrideBasal` | 0x8102 | ✅ Verified | **absolute U/h** temp basal; verified live 2026-11-30 end to end (the driver primitive) |
 | `temporaryModifyBasal` | 0x8101 | ✅ Verified | **percent** temp basal, **0–200 %** of the basal pattern; 201 % and above refused `0x13EE` |
 | `stopTempBasal` | 0x8104 | ✅ Verified | cancels either form; verified live 2026-11-30 |
@@ -18,7 +18,7 @@ All verified on an off-body saline bench. Amounts below are what the pump report
 | `stopNormalBolus` | 0x8200 | ✅ Verified | stops an in-flight normal bolus |
 | `stopExtendedBolus` | 0x8201 | 🧪 Identified | not yet exercised. Extended-bolus *start* is ⛔ TBD (not built) |
 | `stopCannulaFillBolus` | 0x8202 | ✅ Verified | stops a running cannula fill (answers `0x8282`; a no-op when nothing runs). The fill itself is capped at **0.70 U** (0.71 U and above are refused `0x13EE`) |
-| `startCannulaFill` | 0x820A | 🧪 Identified | Therapy; volume UE2 (e.g. 0.70 U = `0x0046`); not yet sent by TwiistOff on the bench |
+| `startCannulaFill` | 0x820A | ✅ Verified | Therapy; volume UE2 (e.g. 0.70 U = `0x0046`) + `u8` reason 0 → `0x828A`; at most 0.70 U |
 
 ### Temporary basal (0x8102 absolute / 0x8101 percent / 0x8104 stop) — verified live 2026-11-30
 
@@ -137,6 +137,27 @@ Measured on the bench 2026-12-02:
   the pump raised `occlusion` + `bolusStopped` (recovery: §6.2). The reboot zeroes the status bolus
   fields; **the true delivered amount of a stopped bolus is in pump-log record `0x005A`** (§8).
 - Status byte 76 is the bolus **category** (5 = manual bolus for every `0x8400`, 1 = pump-button bolus).
+
+Measured on the bench 2026-12-04:
+
+- **Smallest bolus 0.05 U, then 0.01 U steps.** 0.01, 0.02, 0.03 and 0.04 U are refused `0x13EE` (the NACK
+  carries the requested amount and the max bolus, not the minimum) and nothing is logged. 0.05 U is accepted;
+  0.07 U is accepted and logged as 0.07 U delivered of 0.07 U requested. TwiistOff refuses an amount under
+  0.05 U before sending it.
+- **`stopBasal` stops all delivery.** With a temp basal running, `stopBasal` alone ends the temp (log `0x0057`,
+  no alert); a later `startBasal` resumes the pattern, not the temp. With a bolus running, `stopBasal` stops the
+  bolus too: basal state 2 (stopping) for about 4 s, then the bolus ends early (`0x005A`, e.g. 0.15 of 1.00 U)
+  and the pump raises alert bit 3 `bolusStopped`, **409-0003 Interrupted Bolus**, which needs `clearPumpAlert`
+  (`0x0400` + `0800`). A driver that suspends should stop a running bolus first (`0x8200`) or expect that
+  alert, and take the delivered amount from `0x005A`.
+- **A bolus and a temp basal run on through a link drop.** A 1.00 U bolus with the link down for 40 s
+  completed in full (`0x005B` 1.00 of 1.00 U), though it took 70 s against 39 s with the link up; a temp
+  basal with the link down for 60 s was still running after the reconnect and stopped normally with
+  `0x8104`. The log adds only `0x003A` (link dropped) and `0x0039` (session started).
+- **With basal stopped the pump refuses a bolus and a temp basal** (`0x13ED`, nothing logged): start basal
+  first. TwiistOff's delivery gate blocks both while basal is stopped.
+- **A temp basal takes 0.01 U/h steps:** 0.11 U/h was accepted and reported back as 0.11 U/h. The range is
+  unchanged (0, or 0.10 U/h up to the max basal rate).
 
 **Byte-offset trap (cost an early bench probe a false conclusion, 2026-11-30).** A "0.1 U" probe sent as
 `00000000000A000028232823…` puts `00 0A` at bytes 4–5, i.e. `normalBolus_UE2 = 0x0A00 = 2560 =

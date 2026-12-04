@@ -16,7 +16,8 @@ How the pump reports trouble and refuses commands.
 Bit numbers are the pump's own numbering (not sequential: notice bit 2, for example, is unused). Each
 bit has a working name, and its Twiist title and display id. Raised live on the bench so far: alarm bits 6 `baseDetached` (cassette removed
 **while delivering**; a removal with basal stopped raises nothing) and 8 `occlusion`; alert bits 0
-`reattachCassette`, 3 `bolusStopped` and 6 `pumpIdle` (raised 15:00 after delivery stopped with the idle
+`reattachCassette`, 3 `bolusStopped`, 4 `noRemoteInterface` (raised when the walk-away timeout `0x8007` ran out
+with the phone out of contact; basal kept running) and 6 `pumpIdle` (raised 15:00 after delivery stopped with the idle
 duration `0x8000` set to 15 min); notice bits 1 `timeOffsetChanged` and 4 `utcTimeChanged`.
 
 | Bit | Alarm (bytes 2–3) | Alert (bytes 4–5) | Notice (bytes 82–83) |

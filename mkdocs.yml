@@ -57,7 +57,7 @@ nav:
       - Self-diagnosis: using/self-diagnosis.md
       - REST API: using/rest-api.md
       - Troubleshooting: using/troubleshooting.md
-  - Writing a driver:
+  - What a Driver Needs:
       - driver/index.md
       - BLE and session: driver/ble-and-session.md
       - Crypto and transport: driver/crypto-and-transport.md
@@ -68,3 +68,8 @@ nav:
       - History and log records: driver/history-log-records.md
       - Command catalogue: driver/commands.md
       - State model: driver/state-model.md
+  - Real Looping Drivers:
+      - drivers/index.md
+      - AndroidAPS: drivers/androidaps.md
+      - Loop: drivers/loop.md
+      - Trio: drivers/trio.md

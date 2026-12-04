@@ -147,6 +147,15 @@ class PumpReadinessTest {
         assertEquals(CommandPath.REARM_FAILED, CommandPath.REARM_FAILED.onAnswered())
     }
 
+    @Test
+    fun `readiness never says proven while commands go unanswered`() {
+        for (p in listOf(CommandPath.UNANSWERED, CommandPath.AWAITING_REBOOT, CommandPath.REARM_FAILED)) {
+            val r = PumpReadiness.evaluate(state(path = p))
+            assertFalse("$p", r.canDeliver)
+            assertTrue(r.verdict, r.blockers.any { it.startsWith("command path: ") })
+        }
+    }
+
     // ---- alarmReset gate (byte 90): accepted at 1, refused 0x13ED at 0 ----
 
     @Test

@@ -54,6 +54,10 @@ mg/dL × 100.
 (minute ≥ 30)`). The CRC is **CRC-16/MCRF4XX** over the 96 value bytes of one block, little-endian on
 the wire. The basal and carb-ratio messages both carry the max basal rate, in different places.
 
+**While basal runs** the pump accepts every one of these writes except `0x800A` delivery limits, which it refuses
+`0x13ED` even with unchanged values (the limits stay as they were and verify still answers `01`). Once basal is stopped
+it is accepted (verify `01`), so a limits change is `stopBasal` → `0x800A` → verify → `startBasal`.
+
 **What a configure run does in TwiistOff** (`SetupRunner.configure`):
 
 - Refused before anything is sent when the session is not armed, no status has arrived, the pump is in
@@ -200,7 +204,8 @@ required".
 **Battery change keeping the cassette:** `stopBasal` → `batteryChange 0x8805` (therapy number only)
 **before** the battery comes out → swap the battery, attach the same cassette → restart, reconnect and
 arm (the link drops), self-test → `adjustStartingCassetteVolume 0x8002` only if the reservoir shown is
-wrong → verify → `startBasal`. No prime. What `0x8805` itself does on the pump is ⛔ **TBD** (accepted
+wrong, sent with the cassette's **fill volume** (the pump subtracts 10 U and what was delivered since the fill;
+sending the remaining amount would subtract the delivered insulin twice) → verify → `startBasal`. No prime. What `0x8805` itself does on the pump is ⛔ **TBD** (accepted
 once on the bench; it reset the self-test); the restart is what clears the pump's state.
 
 ### 6.3 Recovery wizards
@@ -246,6 +251,7 @@ connected and armed
   -> cassette attached and self-tested
   -> same cassette or a new one?   (new -> new-cassette set-up)
   -> correct the cassette volume (0x8002), only if the reservoir shown is wrong
+     (the value is the cassette's fill volume, not what is left)
   -> verify 01 -> start basal
 ```
 
@@ -317,7 +323,8 @@ start basal, temp basal, bolus, cannula fill.
 | Closed loop on | the pump's closed loop is enabled (status byte 44 = 0) | delivery starts | turn the loop off |
 | Bolus running (warning) | delivered volume still moving toward the requested one | bolus, cannula fill, prime, change | — |
 | Temp basal running (info) | a temp basal is active | temp basal | — |
-| Alarm sounding, alert, notice, basal stopped, zero temp basal, battery ≤ 15 %, reservoir at or below the low-insulin threshold | — | nothing (warnings) | Alarm recovery for a sounding alarm |
+| Basal stopped (warning) | basal rate 0 with no temp basal; the pump refuses a bolus or a temp basal (`0x13ED`) until `startBasal` | bolus, temp basal | Resume basal |
+| Alarm sounding, alert, notice, zero temp basal, battery ≤ 15 %, reservoir at or below the low-insulin threshold | — | nothing (warnings) | Alarm recovery for a sounding alarm |
 
 Rules of the table:
 

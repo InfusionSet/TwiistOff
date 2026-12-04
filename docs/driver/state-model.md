@@ -75,18 +75,23 @@ status fails closed.
 ## Command path
 
 After every arm, and after every pump reboot, TwiistOff does not trust the command path until the pump has
-answered something:
+answered something, and it stops trusting it as soon as a command goes unanswered:
 
 ```
-REBOOTED -> REARMING -> UNPROVEN_AFTER_REARM -> PROVEN
-                    \-> REARM_FAILED   (re-arm by hand or reconnect)
+alarmReset accepted -> AWAITING_REBOOT -> REBOOTED -> REARMING -> UNPROVEN_AFTER_REARM -> PROVEN
+PROVEN / UNKNOWN -- a command unanswered --> UNANSWERED -> REARMING -> UNPROVEN_AFTER_REARM -> PROVEN
+still unanswered after the one extra re-arm --> REARM_FAILED   (Reconnect, or re-arm by hand)
 ```
 
 A reboot is detected from an `e5332023` re-key notification, or when the status frame `seq` restarts or
 `resetCount` (bytes 30–31) changes ([BLE and session §2.1](ble-and-session.md#21-re-key-reboot-and-re-arm)).
-The app then re-arms on the same link with the stored key (up to 3 attempts, 3 s apart) and sends one read-only
-`getLogRecord` of the log head; its answer moves the path to `PROVEN`. Therapy commands are refused in
-every state before `PROVEN`.
+The app then re-arms **once** on the same link with the stored key (3 s after the signal) and sends one
+read-only `getLogRecord` of the log head; its answer moves the path to `PROVEN`. A second signal for the
+same restart is dropped, never a second arm. A command left unanswered, or an arm that fails, gets one
+extra re-arm; after that the path is `REARM_FAILED` until a reconnect or a manual re-arm. After an
+accepted `alarmReset` the path waits in `AWAITING_REBOOT` for the restart (re-arming anyway if none is
+seen within 30 s), and a second `alarmReset` is refused until the restart is seen. Therapy commands are
+refused in every held state.
 
 ## Sending therapy commands
 
@@ -110,7 +115,7 @@ always stops delivery.
 
 ## Where it lives in the code
 
-`pump/PumpReadiness.kt` (readiness, the `alarmReset` gate, the re-key rule), `pump/PumpConditions.kt`
+`pump/PumpReadiness.kt` (readiness, the `alarmReset` gate, the re-key rule), `pump/RearmGuard.kt` (single-flight re-arm, the unanswered-command rule, `alarmReset` once per alarm), `pump/PumpConditions.kt`
 (the condition table), `pump/RecoveryWizards.kt` (the wizards' plans), `pump/PumpLink.kt` (reboot and
 re-key detection, re-arm, command path), `pump/ReplyRouter.kt` (reply matching),
 `pump/TherapyCommand.kt` (send-once outcomes), `pump/observe/` (records every frame and channel;

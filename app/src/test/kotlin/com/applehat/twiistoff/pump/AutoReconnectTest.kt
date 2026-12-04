@@ -132,6 +132,12 @@ class AutoReconnectTest {
         var pairingRequested: Boolean = false,
         /** Set by a connect (the pump answered the connect with a pairing request, say). */
         var pairingAfterConnect: Boolean = false,
+        /** The armed session's command path is held (restart, unanswered command, failed re-arm). */
+        var pathHeld: Boolean = false,
+        /** A command was answered on the armed session. */
+        var pathProven: Boolean = true,
+        val rearmResults: ArrayDeque<Result<String>> = ArrayDeque(),
+        val proveResults: ArrayDeque<Result<String>> = ArrayDeque(),
     ) : AutoReconnect.Steps {
         val calls = mutableListOf<String>()
         var enabled = true
@@ -141,7 +147,22 @@ class AutoReconnectTest {
             enabled = enabled, ltssValid = ltss, rememberedAddress = remembered, permissionsGranted = true,
             connected = connected, registrationAcknowledged = acked, armed = armed, statusSeen = statusSeen,
             bonded = bonded, pairingRequested = pairingRequested, offReason = offReason,
+            pathHeld = pathHeld, pathProven = pathProven,
         )
+
+        override suspend fun rearm(): Result<String> {
+            calls += "rearm"
+            val r = rearmResults.removeFirstOrNull() ?: Result.success("re-armed; proven")
+            if (r.isSuccess) { pathHeld = false; pathProven = true }
+            return r
+        }
+
+        override suspend fun provePath(): Result<String> {
+            calls += "prove"
+            val r = proveResults.removeFirstOrNull() ?: Result.success("proven")
+            if (r.isSuccess) pathProven = true
+            return r
+        }
 
         override fun disableForInvalidState(reason: String) {
             calls += "disable"
@@ -317,7 +338,7 @@ class AutoReconnectTest {
 
     @Test fun outOfRangeAndOtherLinkFailuresAreTransient() {
         listOf(
-            "connect failed: link not established; re-open the pump advertising window",
+            "connect failed: link not established; check the pump is in range and not connected to another phone, then reconnect",
             "connect timed out",
             "GATT not ready: service discovery did not finish",
             "arm failed: BLE link dropped during the arm handshake - reconnect and arm again",
@@ -430,5 +451,54 @@ class AutoReconnectTest {
         assertTrue(d.reason.contains(AutoReconnect.BOND_LOST))
         // Off by hand: the plain reason.
         assertTrue(AutoReconnect.decide(input(enabled = false)).reason.contains("is off"))
+    }
+
+    // ---- connected is not ready: the command path must be proven ------------------------------
+
+    @Test fun connectedAndArmedButHeldReArmsOnTheSameLink() {
+        // The bench case: link up, armed, status decoding, but commands unanswered after a restart.
+        val steps = FakeSteps(connected = true, acked = true, armed = true, statusSeen = true, pathHeld = true, pathProven = false)
+        val st = run(steps, trigger = "rest")
+        assertEquals(listOf("rearm", "readiness"), steps.calls)
+        assertEquals(Phase.READY, st.phase)
+    }
+
+    @Test fun connectedAndArmedButNeverAnsweredProvesThePath() {
+        val steps = FakeSteps(connected = true, acked = true, armed = true, statusSeen = true, pathProven = false)
+        val st = run(steps, trigger = "ui")
+        assertEquals(listOf("prove", "readiness"), steps.calls)
+        assertEquals(Phase.READY, st.phase)
+    }
+
+    @Test fun aFreshArmIsProvedBeforeReady() {
+        val steps = FakeSteps(pathProven = false)
+        run(steps)
+        assertEquals(listOf("connect", "registration", "arm", "status", "prove", "readiness"), steps.calls)
+    }
+
+    @Test fun aReArmThatDoesNotBringAnswersBackStopsWithoutRetrying() {
+        val steps = FakeSteps(
+            connected = true, acked = true, armed = true, statusSeen = true, pathHeld = true, pathProven = false,
+            rearmResults = ArrayDeque(listOf(Result.failure(IllegalStateException("the pump does not answer commands")))),
+        )
+        val clock = Clock()
+        val st = run(steps, trigger = "rest", clock = clock)
+        assertEquals(listOf("rearm"), steps.calls)
+        assertEquals(Phase.FAILED, st.phase)
+        assertTrue(st.lastError!!, st.lastError!!.contains("does not answer"))
+        // No back-off: another try would only stack arms on the same link.
+        assertTrue(clock.sleeps.isEmpty())
+        assertEquals(1, st.attempt)
+    }
+
+    @Test fun anUnprovenPathIsNotReportedReady() {
+        val steps = FakeSteps(
+            connected = true, acked = true, armed = true, statusSeen = true, pathProven = false,
+            proveResults = ArrayDeque(listOf(Result.failure(IllegalStateException("no answer")))),
+        )
+        val st = run(steps, trigger = "ui")
+        assertEquals(Phase.FAILED, st.phase)
+        assertEquals(listOf("prove"), steps.calls)
+        assertTrue(st.detail, st.detail.contains("does not answer commands"))
     }
 }
