@@ -74,7 +74,7 @@ wizards call the same `SetupRunner` methods as the REST routes. A field the pump
 ## Project layout
 
 ```
-app/src/main/kotlin/io/github/infusionset/twiistoff/
+app/src/main/kotlin/com/infusionset/twiistoff/
   ble/         PumpBleManager (BLE wrapper), BondManager (passkey + bond state), GATT model, MTU policy
   crypto/      HKDF-SHA256 and AES-CCM (RFC 3610)
   protocol/    Frame codec (TwiistChannel), opcode / NACK / status / alarm tables (ProtocolStatus),

@@ -48,7 +48,7 @@ version writes it there on `main`, so a build of `main` reports the latest relea
 - If your shell's default `java` is older than 17, set `JAVA_HOME` to a 17+ JDK for the Gradle run
   (Android Studio ships a suitable JetBrains Runtime).
 - Reinstalling a build signed with a different key fails with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`:
-  `adb uninstall io.github.infusionset.twiistoff`, then install again. That clears the key and blob stored in the
+  `adb uninstall com.infusionset.twiistoff`, then install again. That clears the key and blob stored in the
   app; you will need to enter them again.
 
 ## The debug REST bridge

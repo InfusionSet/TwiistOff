@@ -8,7 +8,7 @@ parameters, example request/response bodies, the error shapes, and which routes 
 versus dangerous writes. If the code and this document disagree, the code wins — fix this document
 in the same change.
 
-**Implementation:** `app/src/main/kotlin/io/github/infusionset/twiistoff/bridge/RestBridge.kt` (plus
+**Implementation:** `app/src/main/kotlin/com/infusionset/twiistoff/bridge/RestBridge.kt` (plus
 `pump/PumpLink.kt` for session operations and `ble/PumpBleManager.kt` for BLE).
 
 ---

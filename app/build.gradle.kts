@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.infusionset.twiistoff"
+    namespace = "com.infusionset.twiistoff"
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "io.github.infusionset.twiistoff"
+        applicationId = "com.infusionset.twiistoff"
         minSdk = 28
         targetSdk = 35
         // The public repo's release workflow writes these into gradle.properties when a vX.Y.Z tag is pushed there;

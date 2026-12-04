@@ -6,7 +6,7 @@ Each entry is one release of TwiistOff. Newest first.
 
 Bench hardware only, never a person.
 
-TwiistOff's first release under its own app id, `io.github.infusionset.twiistoff`. TwiistOff is a bench app and REST
+TwiistOff's first release under its own app id, `com.infusionset.twiistoff`. TwiistOff is a bench app and REST
 bridge for the twiist insulin pump, with documentation written for driver authors.
 
 **What it does:**
