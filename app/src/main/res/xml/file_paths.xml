@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <!-- Session exports are written here, then shared via the Android share sheet. -->
-    <cache-path name="exports" path="exports/" />
+    <!-- The app's data folder (Android/data/<app id>/files/): logs and exports, shared via the share sheet. -->
+    <external-files-path name="logs" path="logs/" />
+    <external-files-path name="exports" path="exports/" />
+    <!-- The same folder when the phone has no external files directory. -->
+    <files-path name="data" path="data/" />
+    <!-- Older session exports were written here. -->
+    <cache-path name="cache_exports" path="exports/" />
 </paths>

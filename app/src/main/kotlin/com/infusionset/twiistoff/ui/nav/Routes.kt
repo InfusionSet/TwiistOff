@@ -21,6 +21,7 @@ object Routes {
     const val PUMP_MENU = "pump_menu"
     const val HISTORY = "history"
     const val ADVANCED = "advanced"
+    const val PERMISSIONS = "permissions"
 
     // Set-up and recovery wizards.
     const val RECOVERY = "recovery"

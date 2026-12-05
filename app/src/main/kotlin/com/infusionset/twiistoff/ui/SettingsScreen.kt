@@ -38,9 +38,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.infusionset.twiistoff.MainViewModel
 import com.infusionset.twiistoff.protocol.SetTimePayload
+import com.infusionset.twiistoff.pump.PumpConditions
 import com.infusionset.twiistoff.pump.PumpSettings
 import com.infusionset.twiistoff.pump.PumpSettings.Setting
+import com.infusionset.twiistoff.pump.RecoveryWizards
 import com.infusionset.twiistoff.ui.components.SectionCard
+import com.infusionset.twiistoff.ui.nav.Routes
 import com.infusionset.twiistoff.ui.pages.ConfigureReport
 
 /**
@@ -55,7 +58,11 @@ import com.infusionset.twiistoff.ui.pages.ConfigureReport
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(vm: MainViewModel, onEditPattern: (PumpSettings.Pattern) -> Unit = {}) {
+fun SettingsScreen(
+    vm: MainViewModel,
+    onEditPattern: (PumpSettings.Pattern) -> Unit = {},
+    onNavigate: (String) -> Unit = {},
+) {
     val s by vm.pumpSettings.collectAsState()
     val unwritten by vm.unwrittenSettings.collectAsState()
     val progress by vm.setupProgress.collectAsState()
@@ -82,6 +89,14 @@ fun SettingsScreen(vm: MainViewModel, onEditPattern: (PumpSettings.Pattern) -> U
     }
 
     fun save(next: PumpSettings) = vm.applySettings(next)
+
+    // The pump refuses new delivery limits while basal runs: those go through the Change delivery limits wizard.
+    val basalRunning = PumpConditions.basalRunning(pump)
+    val limitsNeedWizard = basalRunning && Setting.DELIVERY_LIMITS in unwritten && vm.limitsHeld() == false
+    fun openLimitsWizard() {
+        vm.beginRecovery(RecoveryWizards.Kind.CHANGE_LIMITS)
+        onNavigate(Routes.recovery(RecoveryWizards.Kind.CHANGE_LIMITS.name))
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -110,25 +125,48 @@ fun SettingsScreen(vm: MainViewModel, onEditPattern: (PumpSettings.Pattern) -> U
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
+                val (provable, writeOnly) = unwritten.sortedBy { it.ordinal }.partition { it.provenByVerify }
+                Hint(
+                    when {
+                        writeOnly.isEmpty() -> "A verify that answers 01 proves the pump holds all of these and clears the mark."
+                        provable.isEmpty() -> "Verify cannot check these: write them (the pump takes them while basal runs)."
+                        else -> "A verify 01 clears ${provable.size} of these. Verify cannot check " +
+                            writeOnly.joinToString { it.title } + ": write them (the pump takes them while basal runs)."
+                    },
+                )
+            }
+            if (limitsNeedWizard) {
+                Text(
+                    "The delivery limits changed, and the pump takes new limits only with basal stopped.",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = { vm.verifySettings() }, enabled = pump.armed) { Text("Verify") }
-                if (unwritten.isNotEmpty()) {
+                if (limitsNeedWizard) {
+                    Button(onClick = { openLimitsWizard() }) { Text("Change delivery limits") }
+                } else if (unwritten.isNotEmpty()) {
                     Button(onClick = { vm.writeUnwrittenSettings() }, enabled = pump.armed) { Text("Write ${unwritten.size} unwritten") }
                 }
                 OutlinedButton(onClick = { vm.configurePump() }, enabled = pump.armed) { Text("Rewrite all settings to the pump") }
+            }
+            if (basalRunning) {
+                Hint("Basal is running: an unchanged delivery-limits setting is not rewritten (the pump refuses that write while basal runs).")
             }
             ConfigureReport(progress.configureReport)
         }
 
         SectionCard(title = "Move settings between phones") {
             Text(
-                "Export on the old phone, import on the new one. Importing changes only this app; write or verify afterwards.",
+                "Export on the old phone, import on the new one. Importing changes only this app; write or verify afterwards. " +
+                    "Each export is also kept in the app's data folder (exports/).",
                 style = MaterialTheme.typography.bodySmall,
             )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(onClick = { saveLauncher.launch("twiistoff-settings.json") }) { Text("Export to file") }
+                OutlinedButton(onClick = { vm.saveSettingsExport(); saveLauncher.launch("twiistoff-settings.json") }) { Text("Export to file") }
                 OutlinedButton(onClick = {
+                    vm.saveSettingsExport()
                     val send = Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_TEXT, vm.exportSettingsJson())
                     ctx.startActivity(Intent.createChooser(send, "Share TwiistOff settings"))
                 }) { Text("Share") }
@@ -144,6 +182,11 @@ fun SettingsScreen(vm: MainViewModel, onEditPattern: (PumpSettings.Pattern) -> U
         SettingCard(Setting.DELIVERY_LIMITS, s, unwritten) {
             NumberRow("Max basal", "%.2f".format(s.maxBasalUe2 / 100.0), "U/h") { t -> ue2(t)?.let { save(s.copy(maxBasalUe2 = it)) } }
             NumberRow("Max bolus", "%.2f".format(s.maxBolusUe2 / 100.0), "U") { t -> ue2(t)?.let { save(s.copy(maxBolusUe2 = it)) } }
+            Hint(
+                "The pump takes new delivery limits only with basal stopped. While basal runs, saving here keeps the new " +
+                    "limits in the app; Change delivery limits then suspends delivery, writes them, verifies and starts basal.",
+            )
+            OutlinedButton(onClick = { openLimitsWizard() }) { Text("Change delivery limits") }
         }
 
         SectionCard(title = "Patterns (48 half-hour slots from midnight)") {

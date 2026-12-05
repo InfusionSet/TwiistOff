@@ -50,7 +50,15 @@ object MtuPolicy {
      * but Android 11 and older send it to the pump again, and the pump rejects it (GATT status 4,
      * `GATT_INVALID_PDU`). So on Android 11 the second request (e.g. the one inside arm, after the Device tab
      * already set 247) fails even though the link is at 247.
+     *
+     * The same refusal comes on a link this connection object never negotiated: after a disconnect Android can
+     * keep the physical link (and its MTU) and hand it to the next connect, which then gets GATT status 4 on
+     * its first request. A [gattStatus] of 4 therefore also keeps [requested]; the arm that follows proves
+     * it (at a smaller MTU the pump ignores the arm, and the arm fails).
      */
-    fun afterFailedRequest(requested: Int, alreadyNegotiated: Int?): Int? =
-        alreadyNegotiated?.takeIf { it == requested }
+    fun afterFailedRequest(requested: Int, alreadyNegotiated: Int?, gattStatus: Int? = null): Int? =
+        alreadyNegotiated?.takeIf { it == requested } ?: requested.takeIf { gattStatus == GATT_INVALID_PDU }
+
+    /** GATT status the pump answers a repeat MTU exchange on one link with. */
+    const val GATT_INVALID_PDU = 4
 }

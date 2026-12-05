@@ -14,8 +14,11 @@ is the pump's only "screen".
 | 0x8304 | `cgmStatus` | Presence alone does not mean a CGM is delivering: it also arrives as a 102-byte payload with no glucose data at all (an idle pattern); whether a pump that never had a CGM paired pushes it is unconfirmed (see [State model](state-model.md)). Layout: a 46-byte fixed part — `glucoseRate i16, glucoseValue u16, glucoseTimestamp u32, cgmAlertBitField u32, cgmUrgentAlertBitField u16`, eight u8 state fields, `warmupTimeRemaining_minutes u16, wearTimeRemaining_minutes u16, sensorErrorTimeCheck_minutes u16, manualGlucoseValue u16, manualGlucoseTimestamp u32`, two u8, `disqualifiedGlucoseInfo u16, currentCgmSequenceNumber u32, cgmNoticeBitfield u32, cgmGlucoseAlertValue u16` — then 56 bytes of strings (sensor id, provenance, transmitter firmware) whose split is ⛔ **TBD**. Not needed by a dumb-pump driver; TwiistOff stores it raw. |
 | 0x8705 | `loopStatus` | closed-loop state; a 27-byte payload, layout below. |
 
-TwiistOff decrypts them. Answering each with `opcode + 0x80` on the next packet number is
-optional — a client that never answers status frames still works.
+TwiistOff decrypts them. Answering each with `opcode + 0x80` and its seq, on the next packet number,
+is optional — a client that never answers still works — but the pump sends one push at a time and resends
+it about every 5 s until it is answered. Unanswered, the pumpStatus push repeats every 5 s with fresh
+content and the cgmStatus and loopStatus pushes never come out; with only the pumpStatus push answered,
+the cgmStatus push is resent every 5 s and no new status follows.
 
 **Events and correlation** ([State model](state-model.md)): on the **command channel** the pump
 sends nothing except these three pushes and `request | 0x80` responses (plus `0xFF80` NACKs); no
@@ -43,7 +46,9 @@ Push cadence is about every 5 s on an armed TwiistOff link; `GET /pump/observed`
 | 26 | `notificationAudioBitField` (u8): what the loop is sounding, same bits as `pumpStatus` byte 91 |
 
 The layout was fitted on 2,342 pushes with the closed loop off, so the fields between byte 4 and byte
-21 were 0 throughout: decode them, but do not gate therapy on them. TwiistOff decodes every field
+21 were 0 throughout: decode them, but do not gate therapy on them. With the loop on, a push 2 s after
+switching it on reads gray / Waiting for Loop Complete / calculating, and the next one, once the loop has
+decided, green / N/A / completed, with `lastLoopCompleteTime` = the time of the pump's loop-complete log record. TwiistOff decodes every field
 (`protocol/StatusPushes.kt`); the Monitor page shows ring colour, gray reason and calculation stage.
 
 ### RIS version block (`e5332001`)
@@ -58,8 +63,9 @@ restarts: 10 bytes, five `u16 LE` values.
 | 8–9 | operating mode: 0 = bootloader, 1 = full application |
 
 Versions compare as `major × 1000 + minor` (13.76 → 13076). TwiistOff reads the block after every arm
-and on every indication, shows the messages version on the Monitor page and in Pump tools, and gates
-firmware-dependent commands on it ([Command catalogue](commands.md#firmware-gates)).
+and on every indication, shows the messages and events versions on the Monitor page and in Pump tools,
+warns on any firmware other than the tested 13.76 / 14.32 ([Tested firmware](index.md#tested-firmware)),
+and gates firmware-dependent commands on it ([Command catalogue](commands.md#firmware-gates)).
 
 ### `pumpStatus` field map (verified offsets)
 
@@ -75,15 +81,15 @@ Payload length is 92 bytes (one variant) or **96 bytes** (the variant this unit 
 | 14 / 15 | battery % / self-test % |
 | 16–19 / 20–21 | latest therapy event id (u32) / number available (u16) |
 | 22–23 | `volumeRemainingInCassetteUE2` (0.01 U) |
-| 24–25 / 26–29 / 30–31 | sessionID / therapyState / resetCount |
+| 24–25 / 26–29 / 30–31 | sessionID / `therapyState` / resetCount. `therapyState` is a bitset of what is running: `0x01` self-test, `0x02` cannula fill, `0x04` basal pattern (set in a 0.00 U/h slot too), `0x08` temp basal, `0x20` normal bolus, `0x0100` extended bolus, `0x0400` loop override, `0x0800` auto mode, `0x2000` priming or a stop in progress (after `stopBasal` it can stay set for about 10 s), `0x4000` closed loop on (an override runs on for about 4 s after the loop is switched off); `0` = nothing running |
 | 32–35 / 36–37 | latest engineering event / number available |
-| 38–39 / 40 / 41 | cassette age (min) / insulin remaining % / net basal rate % (i8) |
+| 38–39 / 40 / 41 | cassette age (min) / insulin remaining % / net basal rate % (i8) against the current slot's scheduled rate (reads 0 in a 0.00 U/h slot, stopped or not) |
 | 42–43 | `basalRate_UE2` (0.01 U/h) |
 | 44–45 | `closedLoopLocked` / reason bitfield. Byte 44 = **1 when the pump's closed loop is off, 0 when it is on** (seen on the bench when the loop was switched on and off); byte 45 reads 1 with the loop off, its bits are not mapped |
 | 46–47 / 48–49 / 50–51 | `tempBasalDurationRequested_minutes` / `tempBasalDurationRemaining_minutes` / `tempBasalModifier_percent` (0 for an absolute 0x8102 override) |
 | 52–57 | normal bolus / cannula-prime id, requested UE2, delivered UE2 |
-| 58–67 | extended bolus fields |
-| 68–69 | `netBasalRate_UE2PerHour` (i16) |
+| 58–67 | extended bolus: id (58), requested 0.01 U (60), delivered 0.01 U (62), requested minutes (64), remaining minutes (66); after `stopExtendedBolus` the remaining minutes read 0 while the id and the requested amount stay |
+| 68–69 | `netBasalRate_UE2PerHour` (i16): actual minus the current slot's scheduled rate |
 | 70–71 / 72–75 / 76 | last bolus volume UE2 (delivered amount of the last *ended* bolus, a stopped one included — 0 after an occlusion that delivered nothing) / time UTC / **`BolusCategory`** (not `OreoBolusType`. 5 = `manualBolus` — every `0x8400`/`0x8401` bolus, not `primeBolus`; 1 = `oneButtonBolus`. Changes only when a bolus ends and equalled the pump-log category at 3 of 3 ends; cannula fills never update bytes 70–76.) |
 | 77–78 | one-button bolus state / volume |
 | 79 / 80–81 | priming status / prime volume UE2 |
@@ -98,8 +104,6 @@ rates). Time is seconds since **2008-01-01 UTC**.
 **Partly-decoded fields (⛔ TBD).** The offsets above are measured, but a few blocks are reserved by
 position without confirmed field semantics, and a driver should not rely on them yet:
 
-- **bytes 58–67 extended-bolus block** — offsets held; the extended/dual-bolus feature itself is not
-  built (§7), so these fields are undecoded.
 - **bytes 38–39 cassette age** and **86–89 configuration state** — the configuration-state value is
   used as the delivery gate (§6: `0x0000` vs `0x1FFF` observed) but the per-bit meaning is not
   mapped. Observed progression while configuring: `0 → 0x1F31 → 0x1F7F → 0x1FFF` (fill and prime do

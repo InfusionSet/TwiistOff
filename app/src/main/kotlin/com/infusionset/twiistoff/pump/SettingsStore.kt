@@ -14,8 +14,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * apply only to a value that was never set. Move the record between phones with [exportJson] /
  * [importJson].
  *
- * [unwritten] lists the settings changed in the app since they were last written to the pump (an
- * import, a preset, or an edit whose write failed); the Settings page offers to write them.
+ * [unwritten] lists the settings whose stored value the pump is not known to hold (an import, a preset,
+ * or an edit whose write failed); the Settings page offers to write them. What the pump last confirmed
+ * per setting (accepted writes, verify `01`) is kept with it, in a [SettingsLedger].
  */
 class SettingsStore(context: Context) {
 
@@ -24,10 +25,16 @@ class SettingsStore(context: Context) {
     private val _state = MutableStateFlow(load())
     val state: StateFlow<PumpSettings> = _state.asStateFlow()
 
-    private val _unwritten = MutableStateFlow(loadUnwritten())
+    private var ledger = SettingsLedger(loadUnwritten(), SettingsLedger.parseConfirmed(prefs.getString(KEY_CONFIRMED, null)))
+
+    private val _unwritten = MutableStateFlow(ledger.unwritten)
     val unwritten: StateFlow<Set<PumpSettings.Setting>> = _unwritten.asStateFlow()
 
     fun current(): PumpSettings = _state.value
+
+    /** True when the pump is known to hold [setting]'s stored value, false when known to differ, null when unknown. */
+    @Synchronized
+    fun pumpHolds(setting: PumpSettings.Setting): Boolean? = ledger.pumpHolds(current(), setting)
 
     /** True once this app has saved a record (so a max bolus shown is the app's own, not a default). */
     fun everSaved(): Boolean = prefs.contains(KEY_RECORD) || prefs.contains("maxBolusUe2")
@@ -36,38 +43,51 @@ class SettingsStore(context: Context) {
     fun maxBolusConfigured(): Boolean = everSaved()
 
     /**
-     * Replace the record. Settings whose encoded value changed are added to [unwritten] unless
-     * [writtenToPump] says the caller has just written them.
+     * Replace the record (an edit or a preset). Returns the settings whose encoded value changed; see
+     * [SettingsLedger.replaced] for which become unwritten.
      */
     @Synchronized
-    fun replace(next: PumpSettings, writtenToPump: Set<PumpSettings.Setting> = emptySet()): Set<PumpSettings.Setting> {
-        val changed = changedSettings(_state.value, next)
-        _state.value = next
-        prefs.edit().putString(KEY_RECORD, next.toJson()).apply()
-        setUnwritten((_unwritten.value + changed) - writtenToPump)
+    fun replace(next: PumpSettings): Set<PumpSettings.Setting> {
+        val prev = _state.value
+        val changed = changedSettings(prev, next)
+        save(next)
+        setLedger(ledger.replaced(prev, next))
         return changed
     }
 
-    /** The pump accepted [setting]'s current value. */
+    /** The pump accepted [valueHex] for [setting]. */
     @Synchronized
-    fun markWritten(setting: PumpSettings.Setting) = setUnwritten(_unwritten.value - setting)
+    fun markWritten(setting: PumpSettings.Setting, valueHex: String) = setLedger(ledger.written(current(), setting, valueHex))
 
-    /** The pump accepted every setting (a complete configure). */
+    /** The pump answered verify (`01` = [match]) for the record built from [sent]. */
     @Synchronized
-    fun markAllWritten() = setUnwritten(emptySet())
+    fun markVerified(sent: PumpSettings, match: Boolean) = setLedger(ledger.verified(current(), sent, match))
 
     fun exportJson(): String = current().toJson()
 
-    /** Import an export; every setting becomes "not written yet" until it is written to the pump. */
+    /**
+     * Import an export. A setting equal to the value the pump last confirmed stays written; every other
+     * one is "not written yet" until it is written, or a verify `01` proves the pump holds it.
+     */
+    @Synchronized
     fun importJson(text: String): Result<PumpSettings> =
         PumpSettings.fromJson(text, current()).onSuccess { imported ->
-            replace(imported)
-            setUnwritten(PumpSettings.Setting.entries.toSet())
+            save(imported)
+            setLedger(ledger.imported(imported))
         }
 
-    private fun setUnwritten(set: Set<PumpSettings.Setting>) {
-        _unwritten.value = set
-        prefs.edit().putString(KEY_UNWRITTEN, set.joinToString(",") { it.name }).apply()
+    private fun save(next: PumpSettings) {
+        _state.value = next
+        prefs.edit().putString(KEY_RECORD, next.toJson()).apply()
+    }
+
+    private fun setLedger(next: SettingsLedger) {
+        ledger = next
+        _unwritten.value = next.unwritten
+        prefs.edit()
+            .putString(KEY_UNWRITTEN, next.unwritten.joinToString(",") { it.name })
+            .putString(KEY_CONFIRMED, next.confirmedText())
+            .apply()
     }
 
     private fun loadUnwritten(): Set<PumpSettings.Setting> =
@@ -115,6 +135,7 @@ class SettingsStore(context: Context) {
     companion object {
         private const val KEY_RECORD = "record_v1"
         private const val KEY_UNWRITTEN = "unwritten_v1"
+        private const val KEY_CONFIRMED = "confirmed_v1"
 
         /** Settings whose wire value differs between two records. */
         fun changedSettings(a: PumpSettings, b: PumpSettings): Set<PumpSettings.Setting> =

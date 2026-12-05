@@ -43,7 +43,7 @@ the form `e533XXXX-977c-11e5-a837-0800200c9a66`.
 
 | Suffix | Properties | Role (as used by TwiistOff) |
 |--------|------------|-----------------------------|
-| `e5332001` | read / indicate | RIS block: five u16 LE `risMessagesMajor, risMessagesMinor, risEventsMajor, risEventsMinor, pumpOperatingMode` (this unit: 13.76 / 14.32 / mode 1 = full app; mode 0 = bootloader). Re-indicated at a reboot and ~0.2 s before a cassette-detach status. TwiistOff reads it after every arm and gates firmware-dependent commands on it ([Command catalogue](commands.md#firmware-gates)) |
+| `e5332001` | read / indicate | RIS block: five u16 LE `risMessagesMajor, risMessagesMinor, risEventsMajor, risEventsMinor, pumpOperatingMode` (this unit: 13.76 / 14.32 / mode 1 = full app; mode 0 = bootloader). Re-indicated at a reboot and ~0.2 s before a cassette-detach status. TwiistOff reads it after every arm, warns on any firmware other than 13.76 / 14.32 ([Tested firmware](index.md#tested-firmware)) and gates firmware-dependent commands on it ([Command catalogue](commands.md#firmware-gates)) |
 | `e5332018` | write (no response) | **command channel** — every sealed frame is written here |
 | `e533201c` | notify | **pump → app channel** — sealed frames from the pump |
 | `e5332022` | write / notify | unused by TwiistOff; purpose ⛔ **TBD** |
@@ -69,9 +69,13 @@ info (538 B, big-endian header)
 then a DER ECDSA P-256 signature (70-72 B) appends => total 608-610 B.
 ```
 
-- **Write:** the blob is written in 243-byte chunks (the count follows the actual length:
-  243/243/122-124). A wrong or foreign blob can de-provision the unit — bench-only, user-approved
-  experiments only.
+- **Write:** the blob is followed by its CRC32 (IEEE, little-endian) and sent as packet-numbered
+  writes **with response**, `[n | up to 243 B data]`, n = 1, 2, 3 — 244/244/127-129 bytes for a
+  608-610-byte blob. After the last packet the pump sends one standalone notification `FF|status`:
+  `FF 00` accepted, `FF 02` the transfer failed its check (a write without the CRC32 gets it),
+  `FF 01` the signature is wrong. Without the packet numbers the write fails early: its first byte
+  `00` reads as packet 0, the readback trigger, and the pump pushes its stored blob instead. A wrong
+  or foreign blob can de-provision the unit — bench-only, user-approved experiments only.
 - **Read back:** a plain GATT read is refused. With the notify CCCD on `e5332027` enabled, a
   **write-without-response** to `e5332027` (the readback trigger) makes the pump push
   `[packetNum(1 B) | up to 243 B data]`, packets 1..N, then packet 255 with a 1-byte status
@@ -82,13 +86,15 @@ then a DER ECDSA P-256 signature (70-72 B) appends => total 608-610 B.
   and `PumpLink`, exposed as `POST /pump/replacement` and `GET /pump/replacement/readback`
   ([REST API](../using/rest-api.md)).
 
-**State — write 🟡 Partial, adoption ⛔ TBD.** A chunked write to `e5332027` is acknowledged by the
-pump (`FF00`), armed or in pairing mode, and the stored blob reads back byte-for-byte at MTU 247. What
-is **not** achieved is **adoption**: a readback after a write still showed the previously stored blob,
-so the pump did not start using the written blob as its registration material. What makes the pump
-adopt a blob, and whether it binds its credentials to one unit, are open (see
+**State — write format known; TwiistOff's write 🧪 not yet bench-tested.** A correctly framed write
+is answered `FF 00`, and the readback afterwards returns the written blob: the pump has adopted it.
+The stored blob reads back byte-for-byte at MTU 247. TwiistOff sends the framed format
+(`ReplacementData.framedChunks`) and reads the pump's answer by sequence (the `FF|status` that ends
+a stored-blob push is not the ack), but its framed write has not been run on the bench pump yet;
+its earlier unframed writes were never adopted. Whether the pump binds its credentials to one unit
+is open (see
 [Pairing and setup §9](../using/pairing-and-setup.md#9-open-questions-blob-adoption-and-pump-binding)).
-Do not treat "write acked" as "pump provisioned".
+Do not treat "write acked" as "pump provisioned" until the readback matches.
 
 Pre-bond you can connect, exchange MTU 247, discover GATT, read the Device Name and
 `e5332001`. Enabling notify on some characteristics (notably `e5332027`) returns *Insufficient

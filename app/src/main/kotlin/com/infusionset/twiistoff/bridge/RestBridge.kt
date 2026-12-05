@@ -9,10 +9,12 @@ import com.infusionset.twiistoff.protocol.ProtocolStatus
 import com.infusionset.twiistoff.protocol.PumpMessages
 import com.infusionset.twiistoff.protocol.RawWireBytes
 import com.infusionset.twiistoff.protocol.SetTimePayload
+import com.infusionset.twiistoff.protocol.StatusPushes
 import com.infusionset.twiistoff.protocol.TempBasalStatus
 import com.infusionset.twiistoff.pump.AutoReconnect
 import com.infusionset.twiistoff.pump.PairingFlow
 import com.infusionset.twiistoff.pump.PumpReadiness
+import com.infusionset.twiistoff.pump.TherapyState
 import com.infusionset.twiistoff.pump.ReplacementData
 import com.infusionset.twiistoff.pump.SetupRunner
 import com.infusionset.twiistoff.pump.TherapyOutcome
@@ -43,7 +45,12 @@ import java.net.URLDecoder
  * Route list (canonical, with request/response examples: docs/using/rest-api.md):
  *
  *   GET  /                            route index
- *   GET  /status                      connection/link state (incl. MTU) and subscriptions
+ *   GET  /status                      connection/link state (incl. MTU), subscriptions, missing permissions
+ *   GET  /permissions                 each Android permission the app needs, granted or not, and how it is fixed
+ *   POST /permissions/test-notification   post a test notification
+ *   GET  /files                       the data folder (logs/, exports/) and its files
+ *   GET  /files/get?path=logs/NAME[&tailBytes=N]   one file's text (the end of it with tailBytes)
+ *   POST /files/copy                  copy logs/ and exports/ to the folder chosen on the Permissions page
  *   GET  /devices                     current scan results
  *   GET  /setup[?blob=HEX]            live pairing/setup snapshot: stages + ordering gates + next
  *                                     action + live pump fields + last driver (same state machine
@@ -56,7 +63,7 @@ import java.net.URLDecoder
  *   POST /setup/basal[?rate=&setPattern=] | /setup/cannula-fill?units= | /setup/stop-cannula-fill
  *                                     post-pairing stages; identical semantics to the Setup UI
  *   POST /setup/configure | /setup/verify | /setup/new-cassette   Configure pump (all 20 stored settings) / verify / new cassette
- *   GET  /settings | /settings/export; POST /settings/import | /settings/preset | /settings/set | /settings/write
+ *   GET  /settings | /settings/export; POST /settings/import | /settings/preset | /settings/set | /settings/write | /settings/write-limits
  *                                     the app's stored therapy settings (the only copy), edits and writes
  *   GET  /pump/conditions             active pump conditions and what each blocks (the Safety gate's table)
  *   GET  /recovery[?kind=]; POST /recovery/begin?kind= | /recovery/choice   the recovery wizards' plans and choices
@@ -80,7 +87,7 @@ import java.net.URLDecoder
  *                                     frames (unsolicited/mismatch/NACK), status transitions, loop/cgm
  *   POST /pump/observed/clear         reset the observation rings and counters (no pump I/O)
  *   GET  /pump/state                  armed, salt, counters, last payload, pump clock
- *   GET  /pump/ready                  readiness: canDeliver (0x0040, no alarm, path ok) vs isDelivering (basal > 0)
+ *   GET  /pump/ready                  readiness: canDeliver (0x0040, no alarm, path ok) vs isDelivering (therapyState basal bits)
  *   GET  /pump/activity               the activity line: commands running now, the recent ones and their
  *                                     results, and the current failure alert (the same tracker the app shows)
  *   POST /pump/arm[?respond=false]    body = LTSS hex, or empty = the stored LTSS; (re-)establishes the session
@@ -95,6 +102,7 @@ import java.net.URLDecoder
  *   POST /pump/temp-basal?rate=&duration=      temporaryOverrideBasal 0x8102 (absolute U/h + minutes)
  *   POST /pump/temp-basal/stop                  stopTempBasal 0x8104 (cancel a running temp basal)
  *   POST /pump/replacement?blob=&confirm=     preview/review then write the 608-610-byte blob
+ *   POST /pump/registration-handshake?confirm=&pauseMs=  the app's whole registration sequence
  *   GET  /pump/replacement/readback[?expectedSha256=&gatt=true]
  *                                             read the stored blob back through e5332027 notify
  *                                             packets and compare; gatt=true shows the refused ATT read
@@ -114,6 +122,8 @@ class RestBridge(
     /** The automatic reconnect (start-up, the Reconnect button and POST /setup/reconnect share it). */
     private val auto: AutoReconnect? = null,
     private val port: Int = 8090,
+    /** Permissions and the data folder (the Permissions page shows the same). */
+    private val system: com.infusionset.twiistoff.system.AppSystem? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: ServerSocket? = null
@@ -192,6 +202,33 @@ class RestBridge(
         val response: JSONObject = when {
             method == "GET" && path == "/" -> routeIndex()
             method == "GET" && path == "/status" -> statusJson()
+            method == "GET" && path == "/permissions" -> system?.permissionsJson() ?: err("not available")
+            method == "POST" && path == "/permissions/test-notification" -> {
+                val why = system?.testNotification() ?: "not available".takeIf { system == null }
+                if (why == null) ok() else return@withContext respond(socket, 409, err(why))
+            }
+            method == "GET" && path == "/files" -> system?.filesJson() ?: err("not available")
+            method == "GET" && path == "/files/get" -> {
+                val sys = system ?: return@withContext respond(socket, 404, err("not available"))
+                val file = sys.files.resolve(q["path"])
+                    ?: return@withContext respond(socket, 404, err("no such file: path is logs/NAME or exports/NAME (see GET /files)"))
+                val tail = q["tailBytes"]?.toLongOrNull()?.coerceAtLeast(1)
+                if (tail == null && file.length() > MAX_FILE_BYTES) {
+                    return@withContext respond(
+                        socket, 413,
+                        err("${file.name} is ${file.length()} bytes: ask for the end with tailBytes=, or adb pull ${file.absolutePath}"),
+                    )
+                }
+                val bytes = readTail(file, tail ?: file.length())
+                return@withContext respondPlain(socket, 200, bytes)
+            }
+            method == "POST" && path == "/files/copy" -> {
+                val sys = system ?: return@withContext respond(socket, 404, err("not available"))
+                sys.copyToChosenFolder().fold(
+                    onSuccess = { ok().put("copied", it).put("folder", sys.folderCopy.displayPath()) },
+                    onFailure = { return@withContext respond(socket, 409, err(it.message ?: "copy failed")) },
+                )
+            }
             method == "GET" && path == "/devices" -> devicesJson()
             method == "GET" && path == "/setup" -> setupJson(q["blob"])
             method == "POST" && path == "/setup/blob" -> {
@@ -387,10 +424,15 @@ class RestBridge(
             method == "GET" && path == "/settings/export" ->
                 return@withContext respondText(socket, 200, setup.settingsStore().exportJson())
             method == "POST" && path == "/settings/import" -> {
-                // App-only: replaces the stored record; every setting is then "not written" until written.
+                // App-only: replaces the stored record. A value equal to the one the pump last confirmed stays
+                // written; the rest are "unwritten" until written, or until a verify 01 proves the pump holds them.
                 val r = setup.settingsStore().importJson(body)
                 if (r.isFailure) return@withContext respond(socket, 400, err(r.exceptionOrNull()?.message ?: "import failed"))
-                settingsJson().put("ok", true).put("note", "imported into the app only; POST /settings/verify, or write with /settings/write?all=true or /settings/configure")
+                settingsJson().put("ok", true).put(
+                    "note",
+                    "imported into the app only; POST /settings/verify (01 clears every setting it proves), then write the rest " +
+                        "with /settings/write?all=true",
+                )
             }
             method == "POST" && path == "/settings/preset" -> {
                 val preset = when (q["name"]) {
@@ -410,19 +452,21 @@ class RestBridge(
                 return@withContext runBatch(socket, "settings-set") { setup.applySettings(next, "rest") }
             }
             method == "POST" && path == "/settings/write" -> {
-                // Write stored values: ?setting=NAME (or opcode hex), or ?all=true for every unwritten one.
+                // Write stored values: ?setting=NAME (or opcode hex), ?all=true for every unwritten one, or both.
                 val store = setup.settingsStore()
-                val which = when {
-                    q["all"]?.toBooleanStrictOrNull() == true -> store.unwritten.value
-                    q["setting"] != null -> setOf(
-                        com.infusionset.twiistoff.pump.PumpSettings.Setting.byName(q["setting"]!!)
-                            ?: return@withContext respond(socket, 400, err("unknown setting ${q["setting"]}")),
-                    )
-                    else -> return@withContext respond(socket, 400, err("use ?setting=<name|opcode> or ?all=true"))
+                val all = q["all"]?.toBooleanStrictOrNull() == true
+                val one = q["setting"]?.let { name ->
+                    com.infusionset.twiistoff.pump.PumpSettings.Setting.byName(name)
+                        ?: return@withContext respond(socket, 400, err("unknown setting $name"))
                 }
+                if (!all && one == null) return@withContext respond(socket, 400, err("use ?setting=<name|opcode>, ?all=true, or both"))
+                val which = (if (all) store.unwritten.value else emptySet()) + listOfNotNull(one)
                 if (which.isEmpty()) return@withContext respond(socket, 200, settingsJson().put("ok", true).put("note", "nothing to write"))
                 return@withContext runBatch(socket, "settings-write") { setup.writeStored(which, "rest") }
             }
+            method == "POST" && path == "/settings/write-limits" ->
+                // Change delivery limits wizard: with basal stopped, write the limits and every unwritten setting.
+                return@withContext runBatch(socket, "settings-write-limits") { setup.writeLimits("rest") }
             method == "POST" && (path == "/settings/configure" || path == "/setup/configure") ->
                 return@withContext runBatch(socket, "configure") { setup.configure("rest") }
             method == "POST" && (path == "/settings/verify" || path == "/setup/verify") ->
@@ -638,6 +682,7 @@ class RestBridge(
                     .put("notes", JSONArray(r.notes))
                     .put("messages", link.state.value.let { s -> pumpMessagesJson(s.alarmBits, s.alarmCode, s.alertBits, s.noticeBits) })
                     .put("commandPath", r.commandPath.name)
+                    .put("firmwareWarning", link.state.value.firmwareWarning ?: JSONObject.NULL)
                     .put("status", link.state.value.let { s ->
                         JSONObject().put("pumpState", s.pumpState ?: JSONObject.NULL)
                             .put("pumpStateBits", s.pumpState?.let { JSONArray(ProtocolStatus.pumpStateBitNames(it)) } ?: JSONObject.NULL)
@@ -669,6 +714,9 @@ class RestBridge(
                     .put("pumpTimeUtc", s.pumpTimeUtcSeconds?.let { SetTimePayload.utcIso(it) } ?: JSONObject.NULL)
                     .put("timeOffsetMinutes", s.timeOffsetMinutes ?: JSONObject.NULL)
                     .put("basalRateUe2", s.basalRateUe2 ?: JSONObject.NULL)
+                    .put("therapyState", s.therapyState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
+                    .put("therapyStateText", s.therapyState?.let { TherapyState.describe(it) } ?: JSONObject.NULL)
+                    .put("basalRunning", s.basalRunning)
                     .put("tempBasalActive", s.tempBasalActive)
                     .put("tempBasalDurationRequestedMin", s.tempBasalDurationRequestedMin ?: JSONObject.NULL)
                     .put("tempBasalDurationRemainingMin", s.tempBasalDurationRemainingMin ?: JSONObject.NULL)
@@ -690,7 +738,10 @@ class RestBridge(
                     .put("lastTherapyOutcome", s.lastTherapyOutcome ?: JSONObject.NULL)
                     .put("autoRearmOnReboot", link.autoRearmOnReboot)
                     .put("risMessagesVersion", s.risMessagesVersion?.let { com.infusionset.twiistoff.pump.RisGate.format(it) } ?: JSONObject.NULL)
+                    .put("risEventsVersion", s.risEventsVersion?.let { com.infusionset.twiistoff.pump.RisGate.format(it) } ?: JSONObject.NULL)
                     .put("risOperatingMode", s.risOperatingMode ?: JSONObject.NULL)
+                    .put("firmwareTested", com.infusionset.twiistoff.pump.RisGate.tested(s.risMessagesVersion, s.risEventsVersion) ?: JSONObject.NULL)
+                    .put("firmwareWarning", s.firmwareWarning ?: JSONObject.NULL)
                     .put("lastRekeyAtMs", s.lastRekeyAtMs ?: JSONObject.NULL)
                     .put("notificationAudio", com.infusionset.twiistoff.pump.PumpConditions.audioText(s.notificationAudioBitField))
                     .put("configurationState", s.configurationState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
@@ -970,6 +1021,61 @@ class RestBridge(
                     onFailure = { e -> err(e.message ?: "readback failed") },
                 )
             }
+            method == "POST" && path == "/pump/registration-handshake" -> {
+                // The app's whole registration sequence in one controlled call: read SRI → read the
+                // stored blob → pause → write → read back, on the unarmed pairing-mode connection.
+                val blob = ReplacementData.completeBlob(body)
+                    ?: return@withContext respond(
+                        socket,
+                        400,
+                        err("body must be a ${ReplacementData.MIN_BYTES}-${ReplacementData.MAX_BYTES}-byte blob as hex"),
+                    )
+                val confirm = q["confirm"]?.toBooleanStrictOrNull() ?: false
+                val pause = q["pauseMs"]?.toLongOrNull()?.coerceIn(0, 15_000) ?: 0L
+                if (!confirm) {
+                    return@withContext respond(
+                        socket,
+                        200,
+                        JSONObject()
+                            .put("ok", true)
+                            .put("stage", "preview")
+                            .put("wrote", false)
+                            .put("requires", "confirm=true")
+                            .put("sha256", ReplacementData.sha256Hex(blob))
+                            .put("pauseMs", pause)
+                            .put(
+                                "note",
+                                "reads SRI + stored blob, pauses, writes, reads back on the unarmed " +
+                                    "pairing-mode connection; confirm=true to run",
+                            ),
+                    )
+                }
+                link.performRegistrationHandshake(blob, pauseMs = pause).fold(
+                    onSuccess = { h ->
+                        JSONObject()
+                            .put("ok", true)
+                            .put("stage", "handshake")
+                            .put("verdict", h.verdict)
+                            .put("adopted", h.adopted)
+                            .put("pauseMs", h.pauseMs)
+                            .put("sriHex", h.sriHex ?: JSONObject.NULL)
+                            .put("beforeSha256", h.blobBefore.sha256)
+                            .put("beforeBytes", h.blobBefore.bytes)
+                            .put("beforeExpirationUtc", h.blobBefore.expirationUtc ?: JSONObject.NULL)
+                            .put("writeSha256", h.write.sha256)
+                            .put("writeRejected", h.write.rejected ?: JSONObject.NULL)
+                            .put("writeAckCodes", JSONArray(h.write.ackCodes))
+                            .put("writePushPackets", h.write.pushPackets)
+                            .put("writeResponseCode", h.write.responseCode ?: JSONObject.NULL)
+                            .put("writeTransferResult", h.write.transferResult ?: JSONObject.NULL)
+                            .put("writeAckNote", h.write.ackNote ?: JSONObject.NULL)
+                            .put("afterSha256", h.blobAfter.sha256)
+                            .put("afterBytes", h.blobAfter.bytes)
+                            .put("afterExpirationUtc", h.blobAfter.expirationUtc ?: JSONObject.NULL)
+                    },
+                    onFailure = { e -> err(e.message ?: "registration handshake failed") },
+                )
+            }
             method == "POST" && path == "/pump/raw-wire" -> {
                 val raw = q["hex"] ?: q["wire"] ?: body.trim()
                 val bytes = RawWireBytes.parse(raw)
@@ -1042,7 +1148,10 @@ class RestBridge(
                 // Persist so the Dev screen's arm field is pre-filled next launch (the UI path does
                 // this via MainViewModel).
                 if (ltssSource == "request") ble.prefs.ltss = ltss
+                val answer = runCatching { StatusPushes.answerSet(q["answer"]) }
+                    .getOrElse { return@withContext respond(socket, 400, err(it.message ?: "bad answer list")) }
                 link.respondToStatus = q["respond"]?.toBooleanStrictOrNull() ?: false
+                link.answerOpcodes = answer
                 val s = link.arm(ltss)
                 if (s.armed) {
                     // Keep the registration decision ARM needs; reset only post-arm stage flags.
@@ -1203,6 +1312,9 @@ class RestBridge(
             listOf(
                 // link / scan / bond / setup
                 "GET /", "GET /status", "GET /devices", "GET /setup[?blob=]",
+                // phone: permissions and the data folder
+                "GET /permissions", "POST /permissions/test-notification",
+                "GET /files", "GET /files/get?path=&tailBytes=", "POST /files/copy",
                 "POST /setup/scan", "POST /setup/connect?address=", "POST /setup/bond?pin=",
                 "POST /setup/reconnect[?wait=true|cancel=true]", "POST /setup/auto-reconnect?enabled=",
                 "POST /setup/forget-pump",
@@ -1224,7 +1336,7 @@ class RestBridge(
                 // therapy settings, conditions, recovery
                 "GET /settings", "GET /settings/export", "POST /settings/import  (body = export JSON)",
                 "POST /settings/preset?name=defaults|bench-replay", "POST /settings/set  (body = JSON fields)",
-                "POST /settings/write?setting=|all=true", "POST /settings/configure", "POST /settings/verify",
+                "POST /settings/write?setting=|all=true", "POST /settings/write-limits", "POST /settings/configure", "POST /settings/verify",
                 "GET /pump/conditions", "GET /recovery[?kind=]", "POST /recovery/begin?kind=",
                 "POST /recovery/choice?sameCassette=&lineFixed=",
                 "POST /pump/stop-basal", "POST /pump/resume-basal", "POST /pump/silence",
@@ -1241,6 +1353,7 @@ class RestBridge(
                 "POST /pump/temp-basal/stop",
                 "POST /pump/time[?epochSeconds=]",
                 "POST /pump/replacement?blob=&confirm=",
+                "POST /pump/registration-handshake?confirm=&pauseMs=",
                 "GET /pump/replacement/readback[?expectedSha256=&gatt=true]",
                 "POST /pump/raw-wire?hex=&confirm=&resp=",
                 "GET /pump/events?start=&count=", "GET /pump/history?limit=",
@@ -1257,6 +1370,7 @@ class RestBridge(
         return JSONObject()
             .put("address", address)
             .put("bondState", state)
+            .put("bondConfirmed", ble.bond.bondConfirmed())
             .put("hasStoredPin", ble.prefs.lastPin.isNotEmpty())
             .put("inAppPasskey", ble.prefs.inAppPasskey)
             .put("pendingPasskeyRequest", pending != null)
@@ -1273,6 +1387,26 @@ class RestBridge(
             .put("error", st.lastError)
             .put("subscribed", JSONArray(ble.subscribed.value.toList()))
             .put("reconnect", reconnectJson())
+            .put("firmwareWarning", link.state.value.firmwareWarning ?: JSONObject.NULL)
+            .put("permissionsMissing", system?.let { s ->
+                JSONArray(com.infusionset.twiistoff.system.AppPermissions.missing(s.permissions()).map { it.id.name })
+            } ?: JSONObject.NULL)
+    }
+
+    /** The last [count] bytes of [file] (the whole file when it is shorter). */
+    private fun readTail(file: java.io.File, count: Long): ByteArray =
+        java.io.RandomAccessFile(file, "r").use { raf ->
+            val n = minOf(count, raf.length(), MAX_FILE_BYTES).toInt()
+            raf.seek(raf.length() - n)
+            ByteArray(n).also { raf.readFully(it) }
+        }
+
+    private fun respondPlain(socket: Socket, code: Int, payload: ByteArray) {
+        val head = "HTTP/1.1 $code ${if (code == 200) "OK" else "Error"}\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: ${payload.size}\r\n" +
+            "Connection: close\r\n\r\n"
+        OutputStreamHelper(socket).use { it.write(head.toByteArray()); it.write(payload) }
     }
 
     /**
@@ -1509,6 +1643,8 @@ class RestBridge(
                     .put("length", st.valueLength)
                     .put("inVerifyRecord", st.inVerifyRecord)
                     .put("editable", st.editable)
+                    .put("provenByVerify", st.provenByVerify)
+                    .put("pumpHolds", store.pumpHolds(st) ?: JSONObject.NULL)
                     .put("unwritten", st in unwritten),
             )
         }
@@ -1520,7 +1656,8 @@ class RestBridge(
             .put("lastVerifyMatch", p.lastVerifyMatch ?: JSONObject.NULL)
             .put("configurationState", link.state.value.configurationState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
             .put("lastWrites", JSONArray(p.configureReport.map { r ->
-                JSONObject().put("setting", r.setting.name).put("accepted", r.accepted).put("outcome", r.outcome).put("valueSent", r.valueHex)
+                JSONObject().put("setting", r.setting.name).put("accepted", r.accepted).put("skipped", r.skipped)
+                    .put("outcome", r.outcome).put("valueSent", r.valueHex)
             }))
             .put("export", JSONObject(s.toJson()))
     }
@@ -1535,7 +1672,7 @@ class RestBridge(
                     .put("result", b.summary)
                     .put("writes", JSONArray(b.results.map { w ->
                         JSONObject().put("setting", w.setting.name).put("opcode", "0x%04X".format(w.setting.opcode))
-                            .put("accepted", w.accepted).put("outcome", w.outcome).put("valueSent", w.valueHex)
+                            .put("accepted", w.accepted).put("skipped", w.skipped).put("outcome", w.outcome).put("valueSent", w.valueHex)
                     }))
                     .put("verifyMatch", b.verifyMatch ?: JSONObject.NULL)
                     .put("configurationState", b.configurationState?.let { "0x%04X".format(it) } ?: JSONObject.NULL)
@@ -1575,6 +1712,9 @@ class RestBridge(
                 state = link.state.value,
                 choices = p.recovery,
                 verifyMatch = p.lastVerifyMatch,
+                maxBasalUe2 = setup.settingsStore().current().maxBasalUe2,
+                maxBolusUe2 = setup.settingsStore().current().maxBolusUe2,
+                limitsHeld = setup.settingsStore().pumpHolds(com.infusionset.twiistoff.pump.PumpSettings.Setting.DELIVERY_LIMITS),
             ),
         )
         val current = com.infusionset.twiistoff.pump.RecoveryWizards.current(steps)
@@ -1934,6 +2074,8 @@ class RestBridge(
 
     companion object {
         private const val TAG = "RestBridge"
+        /** The most `GET /files/get` returns in one answer; ask for the end of a bigger file with tailBytes. */
+        private const val MAX_FILE_BYTES = 8L * 1024 * 1024
 
         /** How long `POST /setup/reconnect?wait=true` waits for the attempt to end. */
         private const val RECONNECT_WAIT_MS = 120_000L

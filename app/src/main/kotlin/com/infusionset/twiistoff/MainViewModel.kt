@@ -267,6 +267,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun writeUnwrittenSettings() =
         runSetup("settings") { setupRunner.writeStored(settings.unwritten.value, "ui").map { it.summary } }
 
+    /** Change delivery limits wizard: write the limits (and the other unwritten settings) with basal stopped. */
+    fun writeLimits() = runSetup("settings") { setupRunner.writeLimits("ui").map { it.summary } }
+
+    /** Whether the pump is known to hold the stored delivery limits (null = unknown). */
+    fun limitsHeld(): Boolean? = settings.pumpHolds(com.infusionset.twiistoff.pump.PumpSettings.Setting.DELIVERY_LIMITS)
+
     /** Configure pump: write all 20 stored settings, then re-verify. */
     fun configurePump() = runSetup("configure") { setupRunner.configure("ui").map { it.summary } }
 
@@ -286,7 +292,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun importSettingsJson(text: String): Result<com.infusionset.twiistoff.pump.PumpSettings> =
         settings.importJson(text).also { r ->
             _pumpResult.value = r.fold(
-                onSuccess = { "settings imported into the app; verify, or write them to the pump" },
+                onSuccess = {
+                    val n = settings.unwritten.value.size
+                    if (n == 0) "settings imported into the app; the pump already holds every value"
+                    else "settings imported into the app; $n not confirmed on the pump: verify (01 clears what it proves), or write them"
+                },
                 onFailure = { "import failed: ${it.message}" },
             )
         }
@@ -351,6 +361,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 state = pumpLink.state.value,
                 choices = p.recovery,
                 verifyMatch = p.lastVerifyMatch,
+                maxBasalUe2 = settings.current().maxBasalUe2,
+                maxBolusUe2 = settings.current().maxBolusUe2,
+                limitsHeld = settings.pumpHolds(com.infusionset.twiistoff.pump.PumpSettings.Setting.DELIVERY_LIMITS),
             ),
         )
     }
@@ -875,7 +888,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     "not a complete ${ReplacementData.MIN_BYTES}-${ReplacementData.MAX_BYTES}-byte blob (hex)"
                 return@launch
             }
-            _replacementResult.value = "writing ${ReplacementData.chunks(blob).map { it.size }} chunks to ${ReplacementData.CHARACTERISTIC}..."
+            _replacementResult.value = "writing ${ReplacementData.framedChunks(blob).map { it.size }} packets to ${ReplacementData.CHARACTERISTIC}..."
             _replacementResult.value = pumpLink.writeReplacement(blob).fold(
                 onSuccess = { w ->
                     buildString {
@@ -889,6 +902,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 },
                 onFailure = { e -> "replacement write FAILED: ${e.message}" },
+            )
+        } finally {
+            _devBusy.value = false
+        }
+    }
+
+    /**
+     * The pump's registration sequence on the **unarmed pairing-mode** connection, in one call:
+     * read SRI → read the stored blob → pause (where a registration's cloud call sits) → write → read
+     * back. The pump's own notifications decide the verdict (a record push during the write is not
+     * mistaken for the ack). Bench pump only; the UI asks for the confirm first.
+     */
+    fun registrationHandshake(blobHex: String, pauseMs: Long = 0) = viewModelScope.launch(Dispatchers.IO) {
+        if (!_devBusy.compareAndSet(false, true)) return@launch
+        try {
+            val blob = ReplacementData.completeBlob(blobHex)
+            if (blob == null) {
+                _replacementResult.value =
+                    "not a complete ${ReplacementData.MIN_BYTES}-${ReplacementData.MAX_BYTES}-byte blob (hex)"
+                return@launch
+            }
+            _replacementResult.value = "handshake: read SRI + stored blob, pause $pauseMs ms, write, read back..."
+            _replacementResult.value = pumpLink.performRegistrationHandshake(blob, pauseMs).fold(
+                onSuccess = { h ->
+                    buildString {
+                        append("HANDSHAKE ").append(h.verdict).append("\n")
+                        append("SRI ").append(h.sriHex ?: "-").append("\n")
+                        append("before ").append(h.blobBefore.sha256.take(16))
+                            .append("  ").append(h.blobBefore.bytes).append(" B\n")
+                        append("write  ").append(h.write.sha256.take(16))
+                            .append("  acks=").append(h.write.ackCodes.joinToString(",").ifEmpty { "none" })
+                            .append("  rejected=").append(h.write.rejected).append("\n")
+                        append("after  ").append(h.blobAfter.sha256.take(16))
+                            .append("  ").append(h.blobAfter.bytes).append(" B\n")
+                        if (h.write.pushPackets > 0) {
+                            append("record push during the write: ").append(h.write.pushPackets).append(" packets\n")
+                        }
+                        h.write.ackNote?.let { append(it) }
+                    }
+                },
+                onFailure = { e -> "handshake FAILED: ${e.message}" },
             )
         } finally {
             _devBusy.value = false
@@ -970,8 +1024,66 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Builds the single-file share-sheet intent for the whole session. */
     suspend fun buildShareIntent(ctx: Context): Intent = withContext(Dispatchers.IO) {
-        SessionExport.buildShareIntent(ctx, ble)
+        SessionExport.buildShareIntent(ctx, ble, system)
     }
+
+    // ---- Permissions and the data folder ---------------------------------------------------------
+
+    /** Permissions, the default data folder and the optional chosen folder (shared with the REST bridge). */
+    val system: com.infusionset.twiistoff.system.AppSystem = (app as TwiistOffApp).system
+
+    private val _permissions = MutableStateFlow(system.permissions())
+    /** The permission list the Permissions page and the Connect prompt show; [refreshPermissions] re-reads it. */
+    val permissions: StateFlow<List<com.infusionset.twiistoff.system.AppPermissions.Item>> = _permissions.asStateFlow()
+
+    /** Re-read the permissions (on every return to the app: the user may have changed them in settings). */
+    fun refreshPermissions() { _permissions.value = system.permissions() }
+
+    private val _permissionsPromptShown = MutableStateFlow(ble.prefs.permissionsPromptShown)
+    /** True once the first-run permissions prompt was shown (it is not shown again; Connect keeps a card). */
+    val permissionsPromptShown: StateFlow<Boolean> = _permissionsPromptShown.asStateFlow()
+    fun markPermissionsPromptShown() { ble.prefs.permissionsPromptShown = true; _permissionsPromptShown.value = true }
+
+    /** Files in the data folder, newest first, by subfolder. */
+    private val _dataFiles = MutableStateFlow<Map<String, List<com.infusionset.twiistoff.system.DataFolder.Entry>>>(emptyMap())
+    val dataFiles: StateFlow<Map<String, List<com.infusionset.twiistoff.system.DataFolder.Entry>>> = _dataFiles.asStateFlow()
+    fun refreshDataFiles() {
+        _dataFiles.value = com.infusionset.twiistoff.system.DataFolder.SUBFOLDERS.associateWith { system.files.list(it) }
+    }
+
+    private val _filesMessage = MutableStateFlow<String?>(null)
+    /** The result of the last folder action (copy, choose), for the Permissions page. */
+    val filesMessage: StateFlow<String?> = _filesMessage.asStateFlow()
+
+    fun chooseCopyFolder(uri: android.net.Uri) {
+        runCatching { system.folderCopy.choose(uri) }
+            .onSuccess { copyToChosenFolder() }
+            .onFailure { _filesMessage.value = "Could not keep access to that folder: ${it.message}" }
+    }
+
+    fun clearCopyFolder() { system.folderCopy.clear(); _filesMessage.value = "No folder chosen: files stay in the app folder only." }
+
+    fun copyToChosenFolder() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _filesMessage.value = "Copying…"
+            _filesMessage.value = system.copyToChosenFolder().fold(
+                onSuccess = { "Copied $it file(s) to ${system.folderCopy.displayPath()}" },
+                onFailure = { "Copy failed: ${it.message}" },
+            )
+        }
+    }
+
+    /** Saves the settings export into the data folder's exports/ (the Settings page's Export and Share do this too). */
+    fun saveSettingsExport() {
+        val json = exportSettingsJson()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { system.saveExport("twiistoff-settings-${com.infusionset.twiistoff.system.AppFiles.stamp()}.json", json) }
+                .onFailure { Timber.tag("Files").w("settings export not saved: ${it.message}") }
+        }
+    }
+
+    /** Posts a test notification; the answer is null when it was posted, else why not. */
+    fun testNotification(): String? = system.testNotification()
 
     suspend fun buildClipboardText(): String = withContext(Dispatchers.IO) { SessionExport.buildForClipboard(ble) }
 

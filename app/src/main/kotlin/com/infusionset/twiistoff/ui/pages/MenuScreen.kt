@@ -51,6 +51,10 @@ fun MenuScreen(vm: MainViewModel, export: ExportActions, onNavigate: (String) ->
             MenuItem("History", "Walk the pump's therapy log") { onNavigate(Routes.HISTORY) }
         }
 
+        SectionCard(title = "Phone") {
+            MenuItem("Permissions & files", "Notifications, battery, alarms; the data folder with logs and exports") { onNavigate(Routes.PERMISSIONS) }
+        }
+
         SectionCard(title = "Session") {
             // Same setting as Connect > Previous session and POST /setup/auto-reconnect: bench tests that need
             // the link to stay down (walk-away) turn it off here.

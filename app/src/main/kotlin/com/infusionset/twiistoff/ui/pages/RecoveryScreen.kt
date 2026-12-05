@@ -121,7 +121,9 @@ fun RecoveryWizardScreen(vm: MainViewModel, kind: RecoveryWizards.Kind, onNaviga
             Act.OPEN_ALARM_WIZARD -> { vm.beginRecovery(RecoveryWizards.Kind.ALARM); onNavigate(Routes.recovery(RecoveryWizards.Kind.ALARM.name)) }
             Act.OPEN_BATTERY_WIZARD -> { vm.beginRecovery(RecoveryWizards.Kind.BATTERY_CHANGE); onNavigate(Routes.recovery(RecoveryWizards.Kind.BATTERY_CHANGE.name)) }
             Act.ADJUST_VOLUME -> askVolume = true
-            Act.START_BASAL -> confirm = "Verify + start basal (0x800F, 0x8100): " + settings.describe(PumpSettings.Setting.BASAL_PATTERN) to { vm.resumeBasal() }
+            Act.WRITE_LIMITS -> confirm = "Write the delivery limits (setDeliveryLimits 0x800A): " +
+                settings.describe(PumpSettings.Setting.DELIVERY_LIMITS) + ", and any other unwritten setting" to { vm.writeLimits() }
+            Act.START_BASAL -> confirm ="Verify + start basal (0x800F, 0x8100): " + settings.describe(PumpSettings.Setting.BASAL_PATTERN) to { vm.resumeBasal() }
         }
     }
 

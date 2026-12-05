@@ -41,6 +41,8 @@ Every step is logged under the `Bond` tag (pairing variant, bond-state transitio
 
 Tap **Export session** (Menu, or Advanced → Session log). Android's share sheet opens with one `twiistoff-session-<serial>-<timestamp>.txt` file: app and phone info, target device and bond state, bonded devices, scan candidates, the full GATT map, and the complete timestamped session log with hex payloads. **Copy all** puts the same report on the clipboard for a quick paste.
 
+The report is also kept in the app's data folder (`exports/`), next to the app log (`logs/`, one file a day), so it can be shared again later or pulled over `adb` ([Permissions and files](permissions-and-files.md#2-the-data-folder)).
+
 ## Known-UUID labels
 
 `e5331fe0-977c-11e5-a837-0800200c9a66` and the nine `e533…` characteristics were seen in a cleartext capture of one pump; they are starred by UUID. Roles as TwiistOff uses them are in [BLE and session](../driver/ble-and-session.md#1-ble-surface). Nordic Secure DFU (`0xFE59`, `8ec9000x-…`) is labelled from Nordic's public documentation.

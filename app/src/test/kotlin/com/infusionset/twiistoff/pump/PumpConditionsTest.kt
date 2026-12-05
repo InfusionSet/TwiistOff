@@ -42,6 +42,18 @@ class PumpConditionsTest {
         lastStatusAtMs = now - statusAgeMs, batteryPercent = 80, cassetteVolumeUe2 = 25000,
     )
 
+    @Test
+    fun `untested firmware warns and blocks nothing, the tested firmware and an unknown one stay quiet`() {
+        val old = eval(state().copy(risMessagesVersion = 13_053, risEventsVersion = 14_009))
+        assertTrue(old.has(Condition.UNTESTED_FIRMWARE))
+        val a = old.active.first { it.condition == Condition.UNTESTED_FIRMWARE }
+        assertEquals(PumpConditions.Severity.WARNING, a.severity)
+        assertEquals("Untested pump firmware 13.53 / 14.09 (tested: 13.76 / 14.32)", a.text)
+        assertTrue(CommandClass.entries.all { c -> old.blockersFor(c).none { it.condition == Condition.UNTESTED_FIRMWARE } })
+        assertFalse(eval(state().copy(risMessagesVersion = 13_076, risEventsVersion = 14_032)).has(Condition.UNTESTED_FIRMWARE))
+        assertFalse(eval(state()).has(Condition.UNTESTED_FIRMWARE))
+    }
+
     private fun eval(s: PumpLink.State, connected: Boolean = true, ltss: Boolean = true) =
         PumpConditions.evaluate(PumpConditions.Input(connected, ltss, s, now, lowInsulinUe2 = 2000))
 

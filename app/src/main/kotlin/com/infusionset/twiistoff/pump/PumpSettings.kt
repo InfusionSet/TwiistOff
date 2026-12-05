@@ -107,6 +107,19 @@ data class PumpSettings(
         CGM_INFO(0x8310, "CGM info (no CGM)", 52, false, editable = false),
         ;
 
+        /**
+         * True when a verify `01` proves the pump holds this setting's whole value: the record carries every
+         * byte of it (a pattern through its CRC) and the pump compares it. The record carries the quiet-mode
+         * flag but not the audio level, and the signal-loss switch but not its minutes; and the pump answers
+         * `01` whatever the low-insulin and walk-away fields hold. Those four are not proven.
+         */
+        val provenByVerify: Boolean
+            get() = comparedByVerify && this != AUDIO && this != CGM_SIGNAL_LOSS
+
+        /** True when the pump compares (part of) this setting in verify: a mismatch there makes it answer `00`. */
+        val comparedByVerify: Boolean
+            get() = inVerifyRecord && this != LOW_INSULIN && this != WALKAWAY
+
         companion object {
             fun byOpcode(opcode: Int): Setting? = entries.firstOrNull { it.opcode == opcode }
             fun byName(name: String): Setting? =

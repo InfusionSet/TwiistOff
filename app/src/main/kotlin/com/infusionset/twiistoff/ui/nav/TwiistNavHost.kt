@@ -59,6 +59,10 @@ import com.infusionset.twiistoff.ui.pages.MenuScreen
 import com.infusionset.twiistoff.ui.pages.MonitorScreen
 import com.infusionset.twiistoff.ui.pages.PumpMenuScreen
 import com.infusionset.twiistoff.ui.pages.SetUpScreen
+import com.infusionset.twiistoff.ui.pages.FirstRunPermissionsPrompt
+import com.infusionset.twiistoff.ui.pages.PermissionsScreen
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 
 /**
  * The app's single Navigation-Compose host. Replaces the old hand-rolled Int tab index + nullable
@@ -89,6 +93,11 @@ fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
             navController.navigate(Routes.SETUP)
         }
     }
+
+    // Permissions change in system settings while the app is away: read them again on every return.
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshPermissions() }
+    // The first start asks once for what is missing (Connect keeps a card until all are allowed).
+    FirstRunPermissionsPrompt(vm) { route -> navController.navigate(route) }
 
     Scaffold(
         topBar = {
@@ -136,18 +145,23 @@ fun TwiistNavHost(vm: MainViewModel, export: ExportActions) {
             // Sacred stops / alarms, reachable from every screen.
             Box(Modifier.padding(horizontal = 12.dp)) { BannerStack(vm) { route -> navController.navigate(route) } }
             NavHost(navController = navController, startDestination = Routes.CONNECT, modifier = Modifier.fillMaxSize()) {
-                composable(Routes.CONNECT) { ConnectScreen(vm) }
+                composable(Routes.CONNECT) { ConnectScreen(vm) { route -> navController.navigate(route) } }
                 composable(Routes.MONITOR) { MonitorScreen(vm) }
                 composable(Routes.DELIVER) { DeliverScreen(vm) }
                 composable(Routes.ADJUST) { AdjustScreen(vm) }
                 composable(Routes.MENU) { MenuScreen(vm, export) { route -> navController.navigate(route) } }
                 composable(Routes.SETUP) { SetUpScreen(vm) { route -> navController.navigate(route) } }
                 composable(Routes.SETTINGS) {
-                    SettingsScreen(vm, onEditPattern = { p -> navController.navigate(Routes.pattern(p.name)) })
+                    SettingsScreen(
+                        vm,
+                        onEditPattern = { p -> navController.navigate(Routes.pattern(p.name)) },
+                        onNavigate = { route -> navController.navigate(route) },
+                    )
                 }
                 composable(Routes.PUMP_MENU) { PumpMenuScreen(vm) { route -> navController.navigate(route) } }
                 composable(Routes.HISTORY) { HistoryScreen(vm) }
                 composable(Routes.ADVANCED) { BenchScreen(vm, export) }
+                composable(Routes.PERMISSIONS) { PermissionsScreen(vm) }
                 composable(Routes.RECOVERY) { RecoveryHubScreen(vm) { route -> navController.navigate(route) } }
                 composable(
                     Routes.RECOVERY_WIZARD,

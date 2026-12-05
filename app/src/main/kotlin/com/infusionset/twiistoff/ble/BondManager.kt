@@ -66,6 +66,10 @@ class BondManager(context: Context, private val prefs: AppPrefs) {
     @Volatile private var target: String? = null
     private var registered = false
 
+    /** When this session started a bond, and when the BONDED broadcast arrived (0 = never). */
+    @Volatile private var bondStartedAtMs = 0L
+    @Volatile private var bondConfirmedAtMs = 0L
+
     var inAppPasskey: Boolean
         get() = prefs.inAppPasskey
         set(v) { prefs.inAppPasskey = v; Timber.tag(TAG).i("in-app passkey dialog: $v") }
@@ -101,10 +105,39 @@ class BondManager(context: Context, private val prefs: AppPrefs) {
 
     /** Point bonding at the connected device and publish its current bond state. */
     fun setTarget(address: String?) {
+        if (address != target) {
+            bondStartedAtMs = 0L
+            bondConfirmedAtMs = 0L
+        }
         target = address
         _request.value = null
         _state.value = address?.let { bondStateOf(it) }
         Timber.tag(TAG).i("target=${address ?: "none"} bondState=${_state.value?.let(::stateName) ?: "-"}")
+    }
+
+    /**
+     * Whether the bond is really settled for the current target.
+     *
+     * Android's raw `getBondState()` can report BONDED before the stack has finished: on 2026-12-04 `/bond`
+     * said state 12 while the `BONDING -> BONDED` broadcast only arrived 2.2 s later — and the pump's
+     * registration sequence must not start on a half-finished bond. So, if this session started the bond,
+     * require the BONDED broadcast; otherwise accept an existing BONDED state.
+     */
+    @Suppress("MissingPermission")
+    fun bondConfirmed(): Boolean {
+        val t = target ?: return false
+        if (bondStateOf(t) != BluetoothDevice.BOND_BONDED) return false
+        return bondStartedAtMs == 0L || bondConfirmedAtMs >= bondStartedAtMs
+    }
+
+    /** Wait for [bondConfirmed] (see the note there). Call it before any sequence that needs a settled bond. */
+    suspend fun awaitBonded(timeoutMs: Long = 20_000): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (bondConfirmed()) return true
+            kotlinx.coroutines.delay(100)
+        }
+        return false
     }
 
     @SuppressLint("MissingPermission")
@@ -165,7 +198,10 @@ class BondManager(context: Context, private val prefs: AppPrefs) {
         lastReason = reason
         _state.value = now
         if (now != BluetoothDevice.BOND_BONDING) _request.value = null
-        if (now == BluetoothDevice.BOND_BONDED) onBonded?.invoke(device.address)
+        if (now == BluetoothDevice.BOND_BONDED) {
+            bondConfirmedAtMs = System.currentTimeMillis()
+            onBonded?.invoke(device.address)
+        }
     }
 
     // ---- Actions ----------------------------------------------------------------------------
@@ -210,6 +246,7 @@ class BondManager(context: Context, private val prefs: AppPrefs) {
     @SuppressLint("MissingPermission")
     fun startBond(address: String): Boolean {
         val dev = adapter?.getRemoteDevice(address) ?: return false
+        bondStartedAtMs = System.currentTimeMillis()
         Timber.tag(TAG).i("createBond($address) from ${stateName(dev.bondState)}")
         return runCatching { dev.createBond() }.getOrElse {
             Timber.tag(TAG).e(it, "createBond failed"); false

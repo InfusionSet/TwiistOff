@@ -13,6 +13,28 @@ import java.time.Instant
  */
 class StatusPushesTest {
 
+    @Test
+    fun `all three pushes are answered by default, nothing else`() {
+        assertTrue(StatusPushes.shouldAnswer(0x0200))
+        assertTrue(StatusPushes.shouldAnswer(StatusPushes.LOOP_STATUS_OPCODE))
+        assertTrue(StatusPushes.shouldAnswer(StatusPushes.CGM_STATUS_OPCODE))
+        assertFalse(StatusPushes.shouldAnswer(0x0582))
+        assertFalse(StatusPushes.shouldAnswer(0xFF80))
+    }
+
+    @Test
+    fun `the answer list narrows the set and refuses anything that is not a push`() {
+        assertEquals(StatusPushes.PUSH_OPCODES, StatusPushes.answerSet(null))
+        assertEquals(StatusPushes.PUSH_OPCODES, StatusPushes.answerSet(""))
+        assertEquals(StatusPushes.PUSH_OPCODES, StatusPushes.answerSet("all"))
+        val only = StatusPushes.answerSet("0200")
+        assertEquals(setOf(0x0200), only)
+        assertFalse(StatusPushes.shouldAnswer(StatusPushes.CGM_STATUS_OPCODE, only))
+        assertEquals(setOf(0x0200, 0x8304), StatusPushes.answerSet("0x0200, 8304"))
+        assertTrue(runCatching { StatusPushes.answerSet("0582") }.isFailure)
+        assertTrue(runCatching { StatusPushes.answerSet("zz") }.isFailure)
+    }
+
     private fun hex(s: String): ByteArray = ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
 
     @Test

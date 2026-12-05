@@ -43,8 +43,8 @@ legend as [What a driver needs](../driver/index.md) and the README status board:
 
 **The one thing this bridge cannot do for you (⛔ TBD):** it **consumes** an LTSS you supply to
 `POST /pump/arm`; it cannot **obtain** one. An LTSS is issued at pump registration, which only the
-vendor's app and service do. Likewise a replacement-blob write is acked but its **adoption
-is unconfirmed** (§5.9). Everything else below — status, settings, delivery, cassette/prime, clock,
+vendor's app and service do. Likewise TwiistOff's replacement-blob write follows the pump's
+framed format but has **not yet been bench-tested** (§5.9). Everything else below — status, settings, delivery, cassette/prime, clock,
 history — is driveable once a valid LTSS is armed.
 
 ---
@@ -160,7 +160,11 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | Route | Danger | Notes |
 |---|---|---|
 | `GET /` | READ | Route index (also lists retired routes). |
-| `GET /status` | READ | Link state, address, MTU, subscriptions, and the automatic reconnect (`reconnect`). |
+| `GET /status` | READ | Link state, address, MTU, subscriptions, the automatic reconnect (`reconnect`), the Android permissions still missing (`permissionsMissing`) and the untested-firmware warning (`firmwareWarning`). |
+| `GET /permissions` | READ | Each Android permission the app needs, granted or not, and how the app fixes it; the data folder. No pump I/O. |
+| `POST /permissions/test-notification` | LOW | Posts a test notification. |
+| `GET /files`, `GET /files/get?path=&tailBytes=` | READ | The data folder's files (`logs/`, `exports/`) and one file's text. |
+| `POST /files/copy` | LOW | Copies `logs/` and `exports/` to the folder chosen in the app. |
 | `GET /devices` | READ | Scan results. |
 | `GET /setup[?blob=]` | READ | Live pairing/setup snapshot: stages + ordering gates + next action + live pump fields + last driver (same state machine as the Connect page and cassette set-up wizard); optional blob review. Never returns the blob/LTSS. |
 | `POST /setup/reconnect[?wait=true\|cancel=true]` | MED | Reconnect and re-arm the remembered pump with the stored key: the start-up reconnect, on demand. Link set-up only; nothing that changes delivery or settings. `cancel=true` stops a run or a pending retry. |
@@ -170,15 +174,16 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | `POST /setup/write-blob?confirm=true` | **HIGH** | Writes the stored provisioning blob to `e5332027`; needs an armed session + two-step confirm. |
 | `POST /setup/selfcheck`, `/setup/fill?units=`, `/setup/prime`, `/setup/stop-prime`, `/setup/prime-complete`, `/setup/configure`, `/setup/verify`, `/setup/basal[?rate=&setPattern=]`, `/setup/cannula-fill?units=`, `/setup/stop-cannula-fill` | MED–**HIGH** | Cassette set-up stages (passive self-test; fill; prime; stop + complete; configure all 20 settings; verify; verify + start basal; optional cannula fill/stop). Identical semantics to the cassette set-up wizard; ordering enforced server-side. `prime`, `basal` and `cannula-fill` are delivery-affecting. |
 | `POST /setup/new-cassette` | LOW | Starts a new-cassette set-up in the app (fill and prime required again); no pump I/O. |
-| `GET /settings`, `GET /settings/export` | READ | The app's stored therapy settings (all 20, value + wire bytes + "unwritten" flag, the verify record, last writes); the export JSON. No pump I/O. |
+| `GET /settings`, `GET /settings/export` | READ | The app's stored therapy settings (all 20, value + wire bytes + "unwritten" flag + whether the pump is known to hold it, the verify record, last writes); the export JSON. No pump I/O. |
 | `POST /settings/import`, `POST /settings/preset?name=` | LOW | Replace the app's settings from an export or a preset (`defaults`, `bench-replay`). App only; nothing is written to the pump. |
-| `POST /settings/set`, `POST /settings/write?setting=\|all=true`, `POST /settings/configure` | MED | Store and write changed settings / write stored ones / write all 20 (Configure), then re-verify. Settings include the basal pattern and the closed loop. |
+| `POST /settings/set`, `POST /settings/write?setting=\|all=true`, `POST /settings/configure` | MED | Store and write changed settings / write stored ones / write all 20 (Configure), then re-verify. Settings include the basal pattern and the closed loop. While basal runs the delivery limits are not sent (see below). |
+| `POST /settings/write-limits` | MED | Change delivery limits: with basal stopped, write the delivery limits and every unwritten setting, then re-verify. Refused while basal runs. |
 | `POST /settings/verify` (= `/setup/verify`) | READ | `verifyTherapySettings 0x800F` with the app's record (read-only for the pump). |
 | `GET /pump/conditions` | READ | Active pump conditions and, per kind of command, allowed or the refusal (the delivery gate's table). |
 | `GET /recovery[?kind=]`, `POST /recovery/begin?kind=`, `POST /recovery/choice` | READ / LOW | A recovery wizard's plan from the live state; start a wizard; record "same cassette?" / "line fixed?". App only. |
 | `POST /pump/stop-basal`, `POST /pump/resume-basal` | **HIGH** | `stopBasal 0x8103` (also ends a running temp basal, and stops a running bolus with alert 409-0003 Interrupted Bolus); verify + `startBasal 0x8100` from the stored settings (the pattern; a stopped temp basal does not come back). |
 | `POST /pump/silence`, `POST /pump/clear-alert?mask=`, `POST /pump/clear-notice?mask=` | MED | `silenceAlarms 0x0700` (not yet sent on the bench); `clearPumpAlert 0x0400` / `clearPumpNotice 0x0402` with a bit mask. |
-| `POST /pump/battery-change`, `POST /pump/cassette-change` | **HIGH** | `batteryChange 0x8805` (or `0x8804` on older firmware) / `cassetteChange 0x8804`; refused while basal runs. |
+| `POST /pump/battery-change`, `POST /pump/cassette-change` | **HIGH** | `batteryChange 0x8805` (refused, nothing sent, below RIS messages 13.54) / `cassetteChange 0x8804`; refused while basal runs. |
 | `POST /pump/cassette-volume?units=` | MED | `adjustStartingCassetteVolume 0x8002`. |
 | `POST /pump/rearm` | MED | Re-arm on the existing link with the stored key, then prove the command path. |
 | `POST /pump/calculator-bolus?units=&bg=&carbs=` | HIGH | Bench: a calculator bolus with an optional BG (mg/dL) and carbs (g), sent once: `0x8400` with a BG, `0x8401` when carbs are given. The pump sets the bolus category (BG only 3, carbs only 2, both 4) and logs `0x0082` / `0x007E`; these also feed the pump's own loop. Gated like a bolus; the amount must be at least 0.05 U (the pump's smallest bolus) and not above the stored max bolus. UI: Advanced → Pump tools. |
@@ -200,7 +205,7 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | `GET /pump/observed?limit=&pushes=` | READ | Observe-first log: per-characteristic / per-opcode counts and intervals, labelled frames (response, NACK, mismatch, unsolicited, undecryptable), status transitions, decoded loopStatus/cgmStatus. No pump I/O. |
 | `POST /pump/observed/clear` | LOW | Clears the observation rings and counters (host state only). |
 | `GET /pump/state` | READ | Session state — **contains `sessionSalt`** (secret material for the session log). |
-| `GET /pump/ready` | READ | Fresh status summary; `canDeliver` (0x0040, configured, no alarm, path ok) vs `isDelivering` (basal > 0). |
+| `GET /pump/ready` | READ | Fresh status summary; `canDeliver` (0x0040, configured, no alarm, path ok) vs `isDelivering` (basal running, from `therapyState`); `firmwareWarning` on untested firmware. |
 | `GET /pump/activity` | READ | The app's activity line: commands running now, recent results, and the last failure in plain words (the alert the phone shows). No pump I/O. |
 | `POST /pump/arm` | MED | Establishes the crypto session; LTSS in the body or, empty body, the stored one; MTU 247. |
 | `POST /pump/command` | **HIGH** | Sealed arbitrary opcode/payload, no therapy prefix. Delivery opcodes are reachable. |
@@ -211,6 +216,7 @@ All routes are debug-only. The **Danger** column is about what the route can do 
 | `POST /pump/temp-basal/stop` | **HIGH** | `stopTempBasal` **0x8104**: cancels a running temp basal. **Verified live 2026-11-30**. The safety stop for the route above. |
 | `POST /pump/time` | MED | `setTime` 0x800B: changes the pump clock. |
 | `POST /pump/replacement` | **HIGH** | Provisioning credential write (608-610-byte blob). Can de-provision. Two-step confirm. |
+| `POST /pump/registration-handshake` | **HIGH** | Pairing-mode registration sequence in one call (read SRI → read the stored blob → write → read back) on one notify subscription, after a settled bond. Body = blob hex. Two-step confirm. |
 | `GET /pump/replacement/readback` | LOW | Read-only readback of the stored blob via `e5332027` notifications; compares vs the written/reviewed blob, shows size, SHA-256 and expiry. |
 | `POST /pump/raw-wire` | **HIGH** | Writes fully pre-sealed wire bytes verbatim (counter replay / transport experiments). Two-step confirm. |
 | `GET /pump/events?start=&count=` | READ | Reads pump log records (`getLogRecord` 0x0502) — sends a read command. |
@@ -264,12 +270,20 @@ curl -s http://127.0.0.1:8090/status
   "mtu": 247,
   "error": null,
   "subscribed": ["e5331fe0.../0/e5332018.../0", "e5331fe0.../0/e533201c.../0"],
-  "reconnect": { "enabled": true, "phase": "READY", "...": "see POST /setup/reconnect" }
+  "reconnect": { "enabled": true, "phase": "READY", "...": "see POST /setup/reconnect" },
+  "permissionsMissing": [],
+  "firmwareWarning": null
 }
 ```
 
+`firmwareWarning` is null on the tested pump firmware (RIS messages 13.76 / events 14.32) and while the
+version is not yet read; on any other firmware it reads e.g. `"untested pump firmware 13.53 / 14.09
+(tested: 13.76 / 14.32)"`. It blocks nothing.
+
 `state` ∈ `DISCONNECTED`, `CONNECTING`, `CONNECTED`, `DISCONNECTING`. `reconnect` is the automatic
-reconnect's state, the same object `GET /setup` and `POST /setup/reconnect` return.
+reconnect's state, the same object `GET /setup` and `POST /setup/reconnect` return. `permissionsMissing` names
+the Android permissions still missing ([§5.14](#514-phone-permissions-and-the-data-folder)); empty when all are
+allowed.
 
 #### `GET /devices`
 
@@ -496,7 +510,7 @@ curl -s -X POST "http://127.0.0.1:8090/setup/blob?blob=$(cat blob.hex)"
 {
   "ok": true, "stage": "preview", "stored": false, "requires": "confirm=true",
   "blob": {"valid": true, "size": 609, "expectedSize": "608-610",
-           "sha256": "<sha256 hex>", "chunks": [243, 243, 123],
+           "sha256": "<sha256 hex>", "chunks": [244, 244, 128],
            "signatureBytes": 71, "derSignatureOk": true,
            "expirationUtc": "2027-01-01T00:00:00Z"},
   "note": "preview only - repeat with confirm=true to save the blob in the app. Saving does NOT touch the pump; …"
@@ -656,7 +670,7 @@ path, one tap — like the delivery STOP buttons).
 | registration (ack) | `POST /setup/registration?ack=true&registered=true\|false` | records the operator choice for the paused registration step (never silently skipped) | connected + bonded |
 | arm | `POST /setup/arm` body or `?ltss=` = LTSS hex | saves LTSS, arms the sealed session (MTU 247, salt/startSeq, handshake) | bonded + valid LTSS |
 | blob | `POST /setup/blob?blob=HEX[&confirm=true]` | validate (preview) / persist the replacement blob **locally** (`?clear=true` clears) | always (no pump I/O) |
-| write-blob | `POST /setup/write-blob?confirm=true` | writes the stored blob to `e5332027` in 243-byte chunks (two-step confirm) | armed + valid blob |
+| write-blob | `POST /setup/write-blob?confirm=true` | writes the stored blob to `e5332027` as packet-numbered writes with its CRC32 (two-step confirm) | armed + valid blob |
 | selfcheck | `POST /setup/selfcheck` | observes `pumpStatus` byte 15 until 100 % (≤15 s); **sends no command** | armed |
 | fill | `POST /setup/fill?units=300` (or `?volumeUe2=30000`; default 300 U) | `resetPrime 0x8903` then `setStartingCassetteVolume 0x8003`; the pump will show 10 U less | cassette attached and self-tested |
 | prime | `POST /setup/prime` | `startCassettePrime 0x8900`; after a stop that did not complete the prime, the same route **primes more** | fill declared |
@@ -756,6 +770,7 @@ app records it and retries once after bonding.
 {
   "address": "AA:BB:CC:DD:EE:FF",
   "bondState": 12,
+  "bondConfirmed": true,
   "hasStoredPin": true,
   "inAppPasskey": true,
   "pendingPasskeyRequest": false,
@@ -764,6 +779,9 @@ app records it and retries once after bonding.
 ```
 
 `bondState` is Android's `BluetoothDevice.BOND_*` constant (`10` none, `11` bonding, `12` bonded).
+`bondConfirmed` is stricter: when this app session started the bond, it is true only after Android's
+`BONDED` broadcast (the raw state can read `12` seconds earlier); an existing bond counts as
+confirmed.
 `hasStoredPin` says whether the app remembers the label PIN locally; the PIN itself is never
 returned by this route.
 
@@ -860,7 +878,11 @@ Establish the sealed command channel. **Body (or `?ltss=`)** = LTSS hex (16 or 3
 secret). Sequence: **reset all cached session material** → request MTU 247 → subscribe all → read
 `e5332024` (salt) and `e5332023` (salt+start sequence) → derive keys → write `01` to `e5332023` →
 **wait up to 8 s for a `pumpStatus` frame sealed with the new keys**. `respond=true` additionally
-answers each `pumpStatus` broadcast with `opcode+0x80` (optional experimental behaviour).
+answers the pump's pushes with `opcode+0x80` and the push's seq (experimental); `answer=` picks which,
+as hex opcodes separated by commas (`0200`, `8304`, `8705`; default all three). The pump sends one push at
+a time and resends it about every 5 s until it is answered: with `respond=false` the status repeats every
+5 s and no cgmStatus or loopStatus push arrives; with `answer=0200` the cgmStatus push is resent every 5 s
+and the status stops updating.
 
 A *real handshake* means the pump starts streaming frames sealed with the session keys. The route
 only reports `armed:true` after such a frame decrypts; if none arrives it reports `armed:false`
@@ -954,8 +976,11 @@ Session/transport state plus the latest decoded status counters.
 
 Also reported: `pumpState` (hex + per-bit working names),
 `pumpStateBits`, `alarmResetSupported` (status byte 90), `notificationAudioBitField` (byte 91),
-`resetCount` (bytes 30–31), `commandPath` / `commandPathDetail`, `lastReboot`, `lastTherapyOutcome`
-and `autoRearmOnReboot`, plus `messages` (below).
+`resetCount` (bytes 30–31), `therapyState` (bytes 26–29, hex), `therapyStateText` (its bits in words, e.g.
+`basal pattern, bolus`) and `basalRunning`, `commandPath` / `commandPathDetail`, `lastReboot`, `lastTherapyOutcome`
+and `autoRearmOnReboot`, plus `messages` (below). Firmware: `risMessagesVersion` and `risEventsVersion`
+(`"13.76"`, `"14.32"`), `risOperatingMode` (1 = full application, 0 = bootloader), `firmwareTested`
+(true only on 13.76 / 14.32; null until read) and `firmwareWarning` (as in `GET /status`).
 
 `pumpTimeUtcSeconds`/`pumpTimeUtc` come from `pumpStatus` payload bytes 8–11 (`currentTimeDate_UTC`,
 2008 epoch). `lastPayloadSent` is the full payload as actually sent, therapy-number prefix
@@ -971,10 +996,13 @@ Waits up to 6 s for a fresh `pumpStatus`, then reports readiness, separating **c
   reported), no alarm, not in cassette-change mode.
 - `canDeliver` — `pumpReady`, armed, and `commandPath` not held (after a restart, an alarm reset, or a
   command left unanswered).
-- `isDelivering` — basal rate (bytes 42–43) > 0.
+- `isDelivering` — basal is running: `therapyState` (status bytes 26–29) has the pattern, temp-basal or
+  loop-override bit, so a pattern in a 0.00 U/h slot counts as delivering. Right after `stopBasal` it
+  stays true for up to about 10 s, until the pump has finished the stop.
 - `blockers` — why `canDeliver` is false (e.g. `"pump not configured (configurationState 0x0000) -
   Configure pump writes this app's settings"`); `notes` — active alerts/notices (informational: a
-  ready, stopped pump raises `pumpIdle`).
+  ready, stopped pump raises `pumpIdle`). On untested pump firmware `notes` also carries the
+  `firmwareWarning` text, which is reported on its own too; it never blocks.
 - `ready` — the one-line verdict: `"NOT READY: …"`, `"CAN DELIVER; NOT delivering (…)"`,
   `"CAN DELIVER; delivering basal 2.00 U/h"` (with `" (temp basal, N min left)"` during a temp basal)
   or `"CAN DELIVER; zero temp basal running, N min left (no insulin until it ends or is stopped)"`.
@@ -993,7 +1021,7 @@ For the per-command view (what each condition blocks, and why) use `GET /pump/co
   "blockers": [], "notes": ["alerts: 409-0006 Pump Inactive"],
   "messages": [{"type": "alert", "bit": 6, "id": "409-0006", "key": "pump_alert_pumpIdle",
                 "title": "Pump Inactive", "message": null}],
-  "commandPath": "PROVEN",
+  "commandPath": "PROVEN", "firmwareWarning": null,
   "status": {"pumpState": 123,
              "pumpStateBits": ["base","configured","cassette attached","prime done","self-test passed","therapy-ready"],
              "alarmBits": 0, "alarmCode": 0, "alarmResetSupported": false, "alertBits": 64,
@@ -1397,9 +1425,12 @@ foreign blob can de-provision the pump and force a re-pair / re-registration. Th
 been executed live on an **armed** session (an authentic 609-byte blob; chunk echoes
 recorded). The **pairing-mode** write — before any session key exists — is
 `POST /pump/replacement?unarmed=true` (MTU 247, fresh bond).
-The pump acked `FF00`, but the readback afterwards still showed the previously stored blob — so
-`FF00` means "transferred and signature-checked", **not** "adopted", in armed and pairing mode alike.
-What makes the pump commit a blob is ⛔ TBD
+The write sends packet-numbered packets `[n | up to 243 data]`, n from 1, over the blob plus its
+CRC32 (IEEE, little-endian): 244/244/128 bytes for a 609-byte blob. The pump answers with one
+standalone `FF|status` after the last packet: `FF 00` accepted (a later readback then returns the new
+blob), `FF 02` the transfer failed its check, `FF 01` bad signature. The response's `adopted`,
+`transferResult` and `ackNote` carry that answer. TwiistOff's framed write has not been run on the
+bench pump yet; its earlier unframed writes, armed and in pairing mode, were never adopted
 ([Pairing and setup §9](pairing-and-setup.md#9-open-questions-blob-adoption-and-pump-binding)).
 Use the write only as a user-approved bench experiment.
 
@@ -1424,7 +1455,7 @@ curl -s -X POST "http://127.0.0.1:8090/pump/replacement?blob=$(cat blob.hex)"
     "expirationUtc": "2027-01-01T00:00:00Z",
     "sha256": "<sha256 hex>",
     "characteristic": "e5332027",
-    "chunkSizes": [243, 243, 123],
+    "chunkSizes": [244, 244, 128],
     "pumpSerial": "SERIALXXXXX",
     "armed": true,
     "mtu": 247
@@ -1448,10 +1479,12 @@ curl -s -X POST "http://127.0.0.1:8090/pump/replacement?blob=$(cat blob.hex)&con
   "pumpSerial": "SERIALXXXXX",
   "mtu": 247,
   "chunks": [
-    {"index": 1, "size": 243, "echo": "…", "echoBytes": 243},
-    {"index": 2, "size": 243, "echo": "…", "echoBytes": 243},
-    {"index": 3, "size": 123, "echo": "…", "echoBytes": 123}
-  ]
+    {"index": 1, "size": 244, "echo": "…", "echoBytes": 244},
+    {"index": 2, "size": 244, "echo": "…", "echoBytes": 244},
+    {"index": 3, "size": 128, "echo": "…", "echoBytes": 128}
+  ],
+  "adopted": true, "responseCode": 255, "transferResult": 0, "ackHex": "FF00",
+  "ackNote": "FF00 - pump ACCEPTED the transfer (adoption still needs the readback)"
 }
 ```
 
@@ -1464,6 +1497,58 @@ Errors:
 - `200 {"ok":false,"error":"chunk 2/3 failed after 1 chunk(s) were accepted: … The pump may hold a PARTIAL blob - review before retrying."}`
   — a partial write is the dangerous case; do not blindly retry.
 - **DANGER (HIGH):** provisioning credential write, irreversible from the phone's side.
+
+#### `POST /pump/registration-handshake[?confirm=true]`
+
+The pump's registration sequence in one call, on the **unarmed pairing-mode** connection (pump in
+pairing mode, bonded, MTU 247, not armed): read the SRI (`e5332026`) → read the stored blob back →
+write the blob → read it back. The `e5332027` notify subscription is enabled once and held for the
+whole sequence, and the call first waits (up to 20 s) for a settled bond (`bondConfirmed` in
+`GET /bond`). The body is the blob hex. `pauseMs` (0-15000, default 0) inserts an optional pause
+before the write. The **Provision** screen's "Registration handshake (pairing mode)" card runs the
+same call.
+
+Step 1 — preview (nothing sent):
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/pump/registration-handshake" --data "$(cat blob.hex)"
+```
+
+```json
+{"ok": true, "stage": "preview", "wrote": false, "requires": "confirm=true",
+ "sha256": "<sha256 hex>", "pauseMs": 0,
+ "note": "reads SRI + stored blob, pauses, writes, reads back on the unarmed pairing-mode connection; confirm=true to run"}
+```
+
+Step 2 — run:
+
+```bash
+curl -s -X POST "http://127.0.0.1:8090/pump/registration-handshake?confirm=true" --data "$(cat blob.hex)"
+```
+
+```json
+{
+  "ok": true, "stage": "handshake",
+  "verdict": "ADOPTED - the stored record is the blob just written", "adopted": true, "pauseMs": 0,
+  "sriHex": "<64 hex>",
+  "beforeSha256": "<sha256 hex>", "beforeBytes": 609, "beforeExpirationUtc": "2027-01-01T00:00:00Z",
+  "writeSha256": "<sha256 hex>", "writeRejected": false, "writeAckCodes": ["FF00"],
+  "writePushPackets": 0, "writeResponseCode": 255, "writeTransferResult": 0,
+  "writeAckNote": "FF00 - pump ACCEPTED the transfer (adoption still needs the readback)",
+  "afterSha256": "<sha256 hex>", "afterBytes": 609, "afterExpirationUtc": "2027-01-01T00:00:00Z"
+}
+```
+
+`verdict` is one of `ADOPTED` (the readback after the write is the blob written), `REJECTED <codes>`
+(a standalone non-zero `FF|status`), `NOT ADOPTED` (`FF 00` but the stored blob is unchanged) or
+`UNCONFIRMED` (no standalone ack). `writePushPackets` counts stored-blob push packets the pump sent
+during the write; their `FF|status` terminators are never taken as the ack. Writing the blob the
+pump already holds is the safe way to test the write: the registration does not move.
+
+Errors: `400` when the body is not a 608-610-byte blob; `200 {"ok":false,"error":…}` when not
+connected, not bonded within 20 s, armed (the handshake runs unarmed), below MTU 247, or when
+`e5332027` is not discovered or its notify does not enable. **DANGER (HIGH):** provisioning
+credential write, irreversible from the phone's side.
 
 #### `GET /pump/replacement/readback[?expectedSha256=HEX]`
 
@@ -1590,17 +1675,18 @@ curl -s "http://127.0.0.1:8090/settings"
 {
   "settings": [
     {"name": "IDLE_ALERT", "opcode": "0x8000", "title": "Pump-idle alert", "value": "15 min",
-     "wire": "0F00", "length": 2, "inVerifyRecord": false, "editable": true, "unwritten": false},
+     "wire": "0F00", "length": 2, "inVerifyRecord": false, "editable": true, "provenByVerify": false,
+     "pumpHolds": true, "unwritten": false},
     {"name": "DELIVERY_LIMITS", "opcode": "0x800A", "title": "Delivery limits",
      "value": "max basal 5.00 U/h, max bolus 5.00 U", "wire": "F401F401", "length": 4,
-     "inVerifyRecord": true, "editable": true, "unwritten": true},
+     "inVerifyRecord": true, "editable": true, "provenByVerify": true, "pumpHolds": null, "unwritten": true},
     "…"
   ],
   "problems": [],
   "verifyRecord": "<84 hex: the 42-byte verifyTherapySettings record>",
   "lastVerifyMatch": true,
   "configurationState": "0x1FFF",
-  "lastWrites": [{"setting": "DELIVERY_LIMITS", "accepted": true, "outcome": "accepted", "valueSent": "F401F401"}],
+  "lastWrites": [{"setting": "DELIVERY_LIMITS", "accepted": true, "skipped": false, "outcome": "accepted", "valueSent": "F401F401"}],
   "export": {"format": "twiistoff-pump-settings", "version": 1, "idleAlertMinutes": 15, "…": "…"}
 }
 ```
@@ -1609,6 +1695,17 @@ curl -s "http://127.0.0.1:8090/settings"
 number; `length` its size in bytes; `problems` lists values outside the bounds the app applies (empty
 when the record may be written). `lastVerifyMatch` is the last verify answer this session (`null` =
 none yet).
+
+**Unwritten, and what the pump holds.** For each setting the app keeps the value the pump last
+confirmed: a write the pump accepted, or a verify `01` for a record that carries the whole setting.
+`pumpHolds` is `true` when the stored value equals it, `false` when it differs, `null` when nothing is
+confirmed. `unwritten` is `true` when the pump is not known to hold the stored value. A verify `01`
+proves the 11 settings with `provenByVerify: true` (the four patterns through their CRCs, the
+delivery limits, the loop targets, the CGM low and high alerts, the display range, one-button bolus
+and the insulin model) and clears their mark. It does not carry the pump-idle alert, the cassette
+reminder, the CGM sleep schedule, the closed-loop switch, the CGM info, the audio level or the CGM
+signal-loss minutes, and the pump answers `01` whatever the low-insulin and walk-away fields hold. Those
+nine are confirmed only by writing them, and the pump takes those writes while basal runs.
 
 #### `GET /settings/export`
 
@@ -1639,13 +1736,15 @@ curl -s "http://127.0.0.1:8090/settings/export" > twiistoff-settings.json
 #### `POST /settings/import` (body = an export)
 
 Replaces the app's settings with an export (missing keys keep the current value; unknown keys are
-ignored). **App only**: every setting becomes "unwritten"; nothing is sent to the pump. Verify or
-write afterwards.
+ignored). **App only**: nothing is sent to the pump. A setting whose value equals the one the pump
+last confirmed stays written; every other setting becomes "unwritten". On a new phone that is all 20.
+Then verify: a `01` clears the 11 settings it proves, and the rest are written with
+`/settings/write?all=true` (the pump takes them while basal runs).
 
 ```bash
 curl -s -X POST --data @twiistoff-settings.json "http://127.0.0.1:8090/settings/import"
 # -> 200 { …GET /settings…, "ok": true,
-#          "note": "imported into the app only; POST /settings/verify, or write with /settings/write?all=true or /settings/configure" }
+#          "note": "imported into the app only; POST /settings/verify (01 clears every setting it proves), then write the rest with /settings/write?all=true" }
 ```
 
 - `400` when the body is not an export (`"format"` must be `"twiistoff-pump-settings"`), is newer
@@ -1683,20 +1782,50 @@ curl -s -X POST --data '{"maxBolusUe2": 400}' "http://127.0.0.1:8090/settings/se
 - `409 {"action":"settings-set","ok":false,"error":"saved in the app; not written (not armed). …"}` when
   the value was stored but could not be written (not armed, or a pump condition blocks settings
   writes). Write it later with `/settings/write`.
+- `409 {"action":"settings-set","ok":false,"error":"saved in the app; not written: the delivery limits differ from the pump's, and the pump takes new delivery limits only with basal stopped …"}`
+  when the change touches the delivery limits while basal runs. Nothing was sent; change them with
+  `/settings/write-limits` (below).
+
+**Delivery limits while basal runs.** The pump refuses `setDeliveryLimits 0x800A` with NACK `0x13ED`
+while basal runs (the pattern or a temp basal), even with an unchanged value, and accepts it once basal
+is stopped. So `/settings/set`, `/settings/write` and `/settings/configure` never send it while basal
+runs:
+
+- the pump holds the stored limits (`pumpHolds: true`): not rewritten. The write is reported with
+  `"skipped": true`, `"accepted": true` and the outcome `unchanged: the pump already holds these limits, …`;
+- the stored limits differ from the pump's (`pumpHolds: false`): the whole request is refused with
+  `409` and nothing is sent;
+- not known (`pumpHolds: null`, e.g. after an import on a new phone): the other settings are written,
+  then the verify decides. `01` means the pump holds the limits (`skipped`, outcome `unchanged (verify
+  01): …`); otherwise the limits are reported `"accepted": false` with the way to change them.
 
 #### `POST /settings/write?setting=NAME` | `?all=true`
 
 Writes stored values without changing them: one setting by `name` or opcode (`setting=LOOP_CONFIG`,
-`setting=0x8700`), or every unwritten one (`all=true`); then re-verifies. Same response as
-`/settings/set` (`action: "settings-write"`); `200 {…, "ok": true, "note": "nothing to write"}` when
-nothing is unwritten.
+`setting=0x8700`), every unwritten one (`all=true`), or both (`all=true&setting=DELIVERY_LIMITS`); then
+re-verifies. Same response as `/settings/set` (`action: "settings-write"`); `200 {…, "ok": true,
+"note": "nothing to write"}` when nothing is unwritten.
+
+#### `POST /settings/write-limits`
+
+The write step of the **Change delivery limits** wizard: with basal stopped, writes the delivery limits
+and every setting still marked unwritten (the limits first: the basal and carb pattern messages carry the
+max basal rate), then re-verifies. Same response as `/settings/set` (`action: "settings-write-limits"`).
+`409` while basal runs (`"not written: basal is running, …"`). The whole change over REST:
+
+```bash
+curl -s -X POST --data '{"maxBolusUe2": 400}' "http://127.0.0.1:8090/settings/set"   # 409 while basal runs: stored, not sent
+curl -s -X POST "http://127.0.0.1:8090/pump/stop-basal"
+curl -s -X POST "http://127.0.0.1:8090/settings/write-limits"                         # writes, then verify 01
+curl -s -X POST "http://127.0.0.1:8090/pump/resume-basal"
+```
 
 #### `POST /settings/configure` (= `POST /setup/configure`)
 
 **Configure pump**: writes every stored setting, all 20, in the configure order, each once, 400 ms
 apart; waits up to 12 s for `configurationState 0x1FFF`; then verifies. A refused write is recorded and
 the run goes on; a write with no answer (outcome unknown) or that could not be sent ends the run. A
-write the pump's firmware is too old for is skipped and reported.
+write whose firmware gate is above the pump's firmware is not sent; it is skipped and reported.
 
 ```bash
 curl -s -X POST "http://127.0.0.1:8090/settings/configure"
@@ -1712,9 +1841,16 @@ curl -s -X POST "http://127.0.0.1:8090/settings/configure"
  "verifyMatch": true, "configurationState": "0x1FFF"}
 ```
 
-- `ok` is true only when every write was accepted and verify did not answer `00`.
-- A write's `outcome` is `accepted`, `refused: <NACK>`, `outcome unknown (no answer)`, `not sent: …`
-  or `skipped: the pump's firmware (RIS 13.50) predates 0x8017`.
+- `ok` is true only when every write was accepted (or skipped because the pump already holds it) and
+  verify did not answer `00`.
+- A write's `outcome` is `accepted`, `refused: <NACK>`, `outcome unknown (no answer)`, `not sent: …`,
+  `skipped: 0x8017 is not tested on pump firmware 13.50; TwiistOff sends it only on 13.68 or later`,
+  or for the delivery limits while basal
+  runs `unchanged: …` / `unchanged (verify 01): …` (`"skipped": true`) or `not written: …`.
+- On a delivering pump whose limits are unchanged the result reads
+  `19/19 writes accepted; Delivery limits unchanged, not rewritten; configurationState 0x1FFF; verify 01`.
+- `409` with the delivery-limits refusal when the stored limits differ from the pump's while basal runs:
+  nothing is sent; use the Change delivery limits wizard or `/settings/write-limits`.
 - `409 {"action":"configure","ok":false,"error":"blocked at CONFIGURE: …"}` when it cannot start: not
   armed, no status yet, cassette-change mode, priming, a blocking pump condition, or invalid stored
   values. Nothing is sent then.
@@ -1766,13 +1902,15 @@ curl -s "http://127.0.0.1:8090/pump/conditions"
 }
 ```
 
-`severity` is `BLOCKING`, `WARNING` or `INFO`; `recovery` names the wizard that resolves the condition;
+`severity` is `BLOCKING`, `WARNING` or `INFO`; `recovery` names the wizard that resolves the condition.
+`UNTESTED_FIRMWARE` (a `WARNING` that blocks nothing) is active when the pump reports firmware other than
+RIS messages 13.76 / events 14.32;
 `suggestedWizard` is the wizard `GET /recovery` opens without `kind`.
 
 #### `GET /recovery[?kind=KIND]`
 
 One wizard's plan, computed from the live pump state and the recorded choices. `KIND` is `CONFIGURE`,
-`ALARM`, `BATTERY_CHANGE`, `REARM`, `NEW_PHONE` or `CHANGE_MODE`; without `kind` the conditions'
+`ALARM`, `BATTERY_CHANGE`, `REARM`, `NEW_PHONE`, `CHANGE_MODE` or `CHANGE_LIMITS`; without `kind` the conditions'
 suggestion is used (and when there is none, only the list of wizards is returned with a note). Each
 step has a `state` (`DONE`, `NOW`, `WAIT`, `LATER`, `SKIPPED`), its instruction, and the buttons the
 app shows for it; `current` is the first step that is `NOW` or `WAIT`.
@@ -1783,7 +1921,7 @@ curl -s "http://127.0.0.1:8090/recovery?kind=ALARM"
 
 ```json
 {
-  "wizards": ["CONFIGURE", "ALARM", "BATTERY_CHANGE", "REARM", "NEW_PHONE", "CHANGE_MODE"],
+  "wizards": ["CONFIGURE", "ALARM", "BATTERY_CHANGE", "REARM", "NEW_PHONE", "CHANGE_MODE", "CHANGE_LIMITS"],
   "kind": "ALARM", "title": "Alarm recovery", "current": "What happened",
   "steps": [
     {"title": "What happened", "state": "NOW",
@@ -1809,6 +1947,7 @@ Each action maps to a route: `ALARM_RESET` → `/pump/alarm-reset`, `SILENCE` �
 `IMPORT_SETTINGS` → `/settings/import`, `LOAD_BENCH_PRESET` → `/settings/preset?name=bench-replay`,
 `SAME_CASSETTE` / `NEW_CASSETTE` / `LINE_FIXED` / `SET_CHANGED` → `/recovery/choice`,
 `ADJUST_VOLUME` → `/pump/cassette-volume`, `START_BASAL` → `/pump/resume-basal`,
+`WRITE_LIMITS` → `/settings/write-limits`,
 `OPEN_CASSETTE_SETUP` → the `/setup/*` stages; `OPEN_CONNECT`, `OPEN_ALARM_WIZARD` and
 `OPEN_BATTERY_WIZARD` open a page or another wizard.
 
@@ -1843,7 +1982,7 @@ resent"`) or an unsendable command (`"not sent: …"`) is `ok: false`.
 | `POST /pump/stop-basal` | `stopBasal 0x8103` | a stop: refused only when nothing can be sent | **Suspend Insulin Delivery** (Pump Menu, battery-change wizard) |
 | `POST /pump/resume-basal` | `verifyTherapySettings 0x800F`, then `startBasal 0x8100` | from the stored settings; refused when verify answers `00` | **Resume basal**, **Start basal** in a wizard |
 | `POST /pump/silence` | `silenceAlarms 0x0700` (therapy number only) | not yet sent on the bench; check status byte 91 bit `0x04` afterwards | **Silence the alarm**, Pump tools |
-| `POST /pump/battery-change` | `batteryChange 0x8805`, or `cassetteChange 0x8804` on firmware older than RIS 13.54 | refused while basal runs; the pump-side effect of `0x8805` is not yet confirmed | battery-change wizard, Pump tools |
+| `POST /pump/battery-change` | `batteryChange 0x8805` | refused while basal runs, and below RIS messages 13.54 (nothing is sent in its place); the pump-side effect of `0x8805` is not yet confirmed | battery-change wizard, Pump tools |
 | `POST /pump/cassette-change` | `cassetteChange 0x8804` (therapy number only) | refused while basal runs; the pump stays in cassette-change mode until it restarts | **Change cassette…**, Pump tools |
 | `POST /pump/cassette-volume?units=290` (or `volumeUe2=`) | `adjustStartingCassetteVolume 0x8002`, `u16` 0.01 U | 0.01–300.00 U; refused when a fill would be | **Correct volume** |
 | `POST /pump/clear-alert?mask=0040` | `clearPumpAlert 0x0400` + `u16` mask | `mask` is hex, `0x0001`–`0xFFFF` | **Clear** on an alert banner, Pump tools |
@@ -1891,6 +2030,75 @@ curl -s -i -X POST "http://127.0.0.1:8090/command?opcode=0310&seq=1"
   ]
 }
 ```
+
+### 5.14 Phone: permissions and the data folder
+
+The same state the **Permissions & files** page shows ([Permissions and files](permissions-and-files.md)). None of
+these routes talks to the pump. The bridge cannot grant a permission: Android only lets the user do that, from the
+page's buttons.
+
+#### `GET /permissions`
+
+```bash
+curl -s http://127.0.0.1:8090/permissions
+```
+
+```json
+{
+  "missing": ["NOTIFICATIONS", "EXACT_ALARMS"],
+  "items": [
+    {"id": "BLUETOOTH", "title": "Bluetooth", "granted": true, "applies": true, "fix": "NONE", "state": "allowed", "why": "…"},
+    {"id": "NOTIFICATIONS", "title": "Notifications", "granted": false, "applies": true, "fix": "RUNTIME_DIALOG", "state": "not allowed", "why": "…"},
+    {"id": "BATTERY_OPTIMISATION", "title": "Ignore battery optimisation", "granted": true, "applies": true, "fix": "NONE", "state": "the app ignores battery optimisation", "why": "…"},
+    {"id": "BACKGROUND_USE", "title": "Background use", "granted": true, "applies": true, "fix": "NONE", "state": "not restricted", "why": "…"},
+    {"id": "EXACT_ALARMS", "title": "Alarms & reminders", "granted": false, "applies": true, "fix": "SETTINGS_PAGE", "state": "not allowed", "why": "…"}
+  ],
+  "dataFolder": {
+    "path": "/storage/emulated/0/Android/data/com.infusionset.twiistoff/files",
+    "external": true,
+    "subfolders": ["logs", "exports"],
+    "chosenFolder": null,
+    "chosenFolderAccess": false
+  }
+}
+```
+
+`fix` is how the page fixes an item: `RUNTIME_DIALOG` (Android's permission dialog), `SYSTEM_DIALOG` (the one-tap
+battery dialog), `SETTINGS_PAGE` (a settings page the user changes) or `NONE`. `applies: false` means Android does
+not ask for it on this version (exact alarms before Android 12); it then counts as granted. `GET /status` carries
+the `missing` list as `permissionsMissing`.
+
+#### `POST /permissions/test-notification`
+
+Posts a test notification. `{"ok": true}`, or HTTP 409 with why not (`"notifications are not allowed"`).
+
+#### `GET /files`
+
+The data folder and its files, newest first.
+
+```json
+{
+  "dataFolder": { "path": "/storage/emulated/0/Android/data/com.infusionset.twiistoff/files", "…": "as above" },
+  "logs": [{"path": "logs/twiistoff-2026-12-04.log", "bytes": 1843311, "modifiedMs": 1796385600000}],
+  "exports": [{"path": "exports/twiistoff-settings-20261204-120000.json", "bytes": 2210, "modifiedMs": 1796385600000}]
+}
+```
+
+#### `GET /files/get?path=logs/NAME[&tailBytes=N]`
+
+One file's text (`text/plain`). `path` is a `path` from `GET /files`: a file directly in `logs/` or `exports/`,
+nothing else (404 otherwise). `tailBytes=N` returns the last N bytes, which is how to read the end of today's log. A
+file over 8 MB without `tailBytes` answers HTTP 413; pull it with `adb pull` instead.
+
+```bash
+curl -s "http://127.0.0.1:8090/files/get?path=logs/twiistoff-2026-12-04.log&tailBytes=20000"
+```
+
+#### `POST /files/copy`
+
+Copies `logs/` and `exports/` to the folder chosen on the Permissions & files page:
+`{"ok": true, "copied": 7, "folder": "Documents/TwiistOff"}`, or HTTP 409 when no folder is chosen or the app lost
+access to it.
 
 ---
 
@@ -1993,7 +2201,7 @@ Read the pump's replies from `GET /notifications`; the app only *predicts* the d
 ```bash
 BLOB=$(cat replacement_blob.hex)                       # 608-610 bytes as hex
 curl -s -X POST "$BASE/pump/replacement?blob=$BLOB"    # preview: size, sha256, expiry, chunks, serial
-curl -s -X POST "$BASE/pump/replacement?blob=$BLOB&confirm=true"   # writes 243-byte chunks
+curl -s -X POST "$BASE/pump/replacement?blob=$BLOB&confirm=true"   # writes [n | data] packets + CRC32
 SHA=$(curl -s -X POST "$BASE/pump/replacement?blob=$BLOB" | sed -n 's/.*"sha256":"\([^"]*\)".*/\1/p')
 curl -s "$BASE/pump/replacement/readback?expectedSha256=$SHA"      # notify readback + compare
 ```
@@ -2071,7 +2279,7 @@ curl -s -X POST $BASE/settings/configure            # only if verify answered 00
 | `pump/PumpLink.kt` | Arm/session, command send, `setTime`, replacement write/readback, raw wire; feeds `observer` |
 | `pump/observe/` | Observe-first instrumentation behind `GET /pump/observed`: `PumpObserver` (rings + stats), `FrameClassifier` (response/NACK/unsolicited labelling), `StatusTransitions` (pumpStatus diff) |
 | `protocol/StatusPushes.kt` | loopStatus (0x8705) / cgmStatus (0x8304) decoders |
-| `pump/ReplacementData.kt` | Blob size/layout validation, length-derived 243-byte chunking, SHA-256, expiry, readback reassembly |
+| `pump/ReplacementData.kt` | Blob size/layout validation, packet-numbered write framing with CRC32, write-window ack classification, SHA-256, expiry, readback reassembly |
 | `pump/SessionMaterial.kt` | The per-session material (channel/keys, message sequence, therapy token, status counter, in-flight flag) and its unit-tested reset contract; `PumpLink.reset` clears it plus the decoded state |
 | `protocol/SetTimePayload.kt` | 0x800B payload (u32 LE seconds since 2008), decode/verify helpers |
 | `protocol/RawCommand.kt` | Simple/Therapy prefix policy, delivery-range classification |

@@ -30,7 +30,7 @@ Related: [Bonding and export](bonding-and-export.md) · [Bench testing](bench-te
 | Recover after a cassette removal / occlusion | ✅ verified | `alarmReset` → restart → automatic re-arm → verify → `startBasal`, **no fill, no prime** on the same cassette; the **Alarm recovery** wizard walks it ([Setup and recovery §6.2–6.3](../driver/setup-and-recovery.md#62-alarm-recovery-cassette-removal-and-occlusion)). |
 | Optional cannula fill / stop | 🧪 commands built, not bench-tested | `0x820A` (0.70 U = `46 00 00`) and stop `0x8202` (**not bench-verified**). |
 | Registration / obtaining the LTSS | ❌ | External; see §7. |
-| A blob written by TwiistOff being adopted | ❌ | Open (adoption, pump binding); see §9. |
+| A blob written by TwiistOff being adopted | 🧪 built, not bench-tested | The write format is known (§9); TwiistOff's framed write has not been run on the pump yet. |
 
 Everything above is shown live on the **Connect** page and the **Cassette set-up** wizard, which follow the passive
 `pumpStatus` stream and are **peer drivers** of the same stages as the REST bridge — tap on the phone
@@ -315,12 +315,14 @@ the wizard pauses instead of guessing. What it *does*:
 - Accept the LTSS (`POST /setup/arm`, stored locally) and the blob (`POST /setup/blob?confirm=true`,
   stored locally), so you can carry on from the BLE side.
 - Read the stored blob back, and write a blob to the pump (`POST /setup/write-blob` on an armed
-  session; `POST /pump/replacement?unarmed=true` in pairing mode, MTU 247, fresh bond). On the bench
-  the pump acknowledged both kinds of write with `FF00`, but a readback afterwards still showed the
-  previously stored blob: the write is transferred, **not adopted** (§9).
-- **Readback rule:** treat a write as *transferred* only when the packet-255 `transferResult` is
-  `FF00` (non-zero = failure), and as *adopted* only when a later readback (trigger write + notify,
-  MTU 247) returns the new blob — which has not happened for any blob TwiistOff wrote.
+  session; `POST /pump/replacement?unarmed=true` or `POST /pump/registration-handshake` in pairing
+  mode, MTU 247, fresh bond). The write sends the blob plus its CRC32 as packet-numbered packets
+  (§9). TwiistOff's earlier unframed writes were never adopted; the framed write is not yet
+  bench-tested.
+- **Readback rule:** treat a write as *accepted* only when the pump's standalone `FF|status` after the
+  last packet is `FF 00` (`FF 02` = the transfer check failed, `FF 01` = bad signature; the `FF|status`
+  that ends a stored-blob push is not the ack), and as *adopted* only when a later readback (trigger
+  write + notify, MTU 247) returns the new blob.
 
 If your pump has never been registered, you cannot finish phase A in TwiistOff. Register it with the
 vendor's app, then import the LTSS/blob here.
@@ -348,10 +350,14 @@ or reinstall the app, bring the settings with you:
    object (`"format": "twiistoff-pump-settings"`, `"version": 1`, then every setting with patterns as
    arrays of wire values); it holds no key and no pump identifiers. Over REST: `GET /settings/export`.
 2. On the new phone: Therapy settings → **Import file** (or **Paste**), or `POST /settings/import` with
-   the export as the body. Importing changes only the app: every setting is marked "not written" until
-   it is written or verified.
-3. Connect and arm, then **Verify**. `01` means the pump already holds these settings; `00` means it
-   does not: **Rewrite all settings to the pump** (Configure), or find the export that matches.
+   the export as the body. Importing changes only the app. On a new phone every setting is marked
+   "not written", because nothing is known yet about what the pump holds.
+3. Connect and arm, then **Verify**. `01` means the pump already holds these settings, and it clears
+   the mark of the 11 settings verify proves. The other nine (the pump-idle alert, low-insulin and
+   walk-away alerts, audio, CGM signal-loss alert, cassette reminder, CGM sleep schedule, closed loop,
+   CGM info) verify cannot check: **Write N unwritten** writes them, and the pump takes them while
+   basal runs. `00` means the pump's settings differ: **Rewrite all settings to the pump** (Configure),
+   or find the export that matches.
 
 Without an export, the app starts from its bench defaults, and verify answers `00` on a pump that was
 configured with other values. If the pump was set up with the bench replay values, load that preset
@@ -430,7 +436,8 @@ forgotten later stays forgotten.
 
 | Question | Status | Note |
 |---|---|---|
-| What makes the pump adopt a written blob? | OPEN | Writes on an armed session (2026-11-30) and in pairing mode (2026-12-01) were both acknowledged `FF00`, but a readback afterwards still showed the previously stored blob (write ≠ adoption). |
+| How must a blob be written for the pump to adopt it? | ANSWERED | Packet-numbered writes `[n \| data]`, n from 1, with response, over the blob plus its CRC32 (IEEE, little-endian): 244/244/128 bytes for 609. The pump answers `FF 00`, and a readback then returns the new blob. Without the packet numbers the first byte reads as the readback trigger; without the CRC32 the pump answers `FF 02`. |
+| Does TwiistOff's framed write get adopted? | OPEN | Built (`ReplacementData.framedChunks`); not yet run on the bench pump. Its earlier unframed writes (armed 2026-11-30, pairing mode 2026-12-01 and 2026-12-04) were not adopted. |
 | Does the pump bind its credentials (blob + LTSS) to one unit? | OPEN | Unknown. |
 
 ---
@@ -447,15 +454,17 @@ Moved to [Troubleshooting](troubleshooting.md).
 - **Read the pump's settings back** — the pump cannot report them; keep the app's export (§8.1).
 - **Write settings silently.** When verify answers `00`, TwiistOff says so and offers Configure; it
   never rewrites the pump's settings, or the basal pattern, without the operator's confirmation.
-- **Blob adoption** — open (§9).
+- **A bench-proven blob write** — the framed write is built but not yet run on the pump (§9).
 
 ---
 
 ## 12. Evidence trail
 
 - Physical pairing mode (§2): observed on the bench pump.
-- Live bench writes: a 609-byte blob written on an armed session (2026-11-30) and a pairing-mode
-  (unarmed) write (2026-12-01), off-body saline bench; both acked `FF00`, neither adopted.
+- Live bench writes from TwiistOff: a 609-byte blob written unframed on an armed session
+  (2026-11-30) and in pairing mode (2026-12-01, 2026-12-04), off-body saline bench; none adopted.
+  The framed format (packet numbers + CRC32) answered `FF 00` and read back as the new blob on the
+  same bench pump on 2026-12-04.
 - Fresh pair → running and cassette/occlusion recovery: walked on the saline bench on 2026-12-02
   over the `/setup/*` and `/pump/*` routes ([Setup and recovery §6.1–6.2](../driver/setup-and-recovery.md#61-fresh-pair--running)).
 - Pump binding: open (§9).

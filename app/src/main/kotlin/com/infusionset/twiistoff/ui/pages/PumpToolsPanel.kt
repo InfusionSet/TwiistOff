@@ -65,7 +65,11 @@ fun PumpToolsPanel(vm: MainViewModel) {
             MetricRow("Commands / responses", "${s.commands} / ${s.responses}")
             MetricRow("Therapy number", "0x%04X".format(vm.pumpLink.currentToken()))
             MetricRow("Last payload sent", s.lastPayloadSent)
-            MetricRow("Pump firmware (RIS messages)", RisGate.format(s.risMessagesVersion) + (s.risOperatingMode?.let { if (it == 1) ", application" else ", bootloader" } ?: ""))
+            MetricRow(
+                "Pump firmware (RIS messages / events)",
+                RisGate.pair(s.risMessagesVersion, s.risEventsVersion) + (s.risOperatingMode?.let { if (it == 1) ", application" else ", bootloader" } ?: "") +
+                    (s.firmwareWarning?.let { " - $it" } ?: ""),
+            )
             MetricRow("Pump audio (byte 91)", PumpConditions.audioText(s.notificationAudioBitField))
             MetricRow("Alarm reset available (byte 90)", s.alarmResetSupported?.toString())
             MetricRow("resetCount", s.resetCount?.toString())
@@ -93,8 +97,10 @@ fun PumpToolsPanel(vm: MainViewModel) {
                 "Used by the battery-change and cassette-change wizards; here on their own. Both are refused while basal runs.",
                 style = MaterialTheme.typography.bodySmall,
             )
+            val batteryRefusal = com.infusionset.twiistoff.pump.SetupRunner.batteryChangeRefusal(s.risMessagesVersion)
+            batteryRefusal?.let { Text("Battery change not offered: $it.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { confirm = "batteryChange 0x8805" to { vm.batteryChange() } }) { Text("Battery change (0x8805)") }
+                OutlinedButton(onClick = { confirm = "batteryChange 0x8805" to { vm.batteryChange() } }, enabled = batteryRefusal == null) { Text("Battery change (0x8805)") }
                 OutlinedButton(onClick = { confirm = "cassetteChange 0x8804" to { vm.cassetteChange() } }) { Text("Cassette change (0x8804)") }
             }
         }

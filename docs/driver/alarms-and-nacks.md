@@ -117,7 +117,7 @@ The retry guidance is engineering judgement, not manufacturer behaviour. Treat `
 | Ask | Answer |
 |---|---|
 | Bolus above the configured max | `0x13EE`, with the requested amount and the limit in the debug values |
-| Absolute temp basal 0.01–0.09 or > 22.00 U/h, or duration < 30 / > 1440 min | `0x13EE` |
+| Absolute temp basal 0.01–0.09 U/h or above the configured max basal, or duration < 30 / > 1440 min | `0x13EE`, with the rate and the max basal in the debug values |
 | Second temp basal while one runs (either form) | `0x13ED` — cancel first |
 | Delivery on an unconfigured pump (`configurationState 0`) | `0x13ED` |
 | Fill in cassette-change mode before a reboot | `0x13ED` |

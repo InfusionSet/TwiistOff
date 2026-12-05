@@ -97,7 +97,7 @@ internal class RebootDetector {
  *
  * - [pumpReady]: the pump says it can deliver — `pumpState` bit `0x0040` therapy-ready and no alarm.
  * - [canDeliver]: [pumpReady] and the command path is usable (not held after a reboot).
- * - [isDelivering]: basal rate (bytes 42-43) > 0.
+ * - [isDelivering]: basal is running, from `therapyState` (a pattern in a 0.00 U/h slot counts; [TherapyState]).
  */
 data class PumpReadiness(
     val statusKnown: Boolean,
@@ -135,6 +135,7 @@ data class PumpReadiness(
             val notes = mutableListOf<String>()
             val ps = s.pumpState
             if (!s.armed) blockers += "not armed"
+            s.firmwareWarning?.let { notes += it }
             if (ps == null) {
                 blockers += "no pumpStatus yet"
                 return PumpReadiness(false, false, false, false, null, blockers, notes, s.commandPath)
@@ -172,7 +173,7 @@ data class PumpReadiness(
                 statusKnown = true,
                 pumpReady = pumpReady,
                 canDeliver = canDeliver,
-                isDelivering = (s.basalRateUe2 ?: 0) > 0,
+                isDelivering = s.basalRunning,
                 basalRateUe2 = s.basalRateUe2,
                 blockers = blockers,
                 notes = notes,

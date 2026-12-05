@@ -58,6 +58,14 @@ class MtuPolicyTest {
         assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = null))
         assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = 23))
         assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = 185))
+        assertNull(MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = null, gattStatus = 133))
+    }
+
+    @Test
+    fun aRepeatExchangeRefusalOnAnInheritedLinkKeepsTheRequestedValue() {
+        // After a disconnect Android handed the next connect the same physical link (bench 2026-12-04):
+        // the first request on the new connection object got GATT status 4.
+        assertEquals(247, MtuPolicy.afterFailedRequest(requested = 247, alreadyNegotiated = null, gattStatus = 4))
     }
 
     @Test

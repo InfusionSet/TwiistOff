@@ -20,8 +20,8 @@ import java.time.Instant
  * ```
  *
  * The DER length byte makes the total data-dependent: **608-610 B, never a fixed 609.** The write
- * path splits into 243-byte BLE writes (243/243/122, 243/243/123 or 243/243/124 depending on the
- * signature length). The read path is notifications on
+ * path sends `blob || crc32Le(blob)` as packet-numbered BLE writes `[n | up to 243 data]`, n from 1
+ * (244/244/127, 244/244/128 or 244/244/129 depending on the signature length; [framedChunks]). The read path is notifications on
  * `e5332027`: `[packetNum(1 byte) | up to 243 bytes data]`, packets 1..N, then packet 255 with a
  * 1-byte status (0 = success); a plain GATT read is refused ([PumpLink.readReplacementBlob]).
  *
@@ -62,7 +62,7 @@ object ReplacementData {
         val valid: Boolean,
         val error: String? = null,
         val sha256: String = "",
-        /** 1-3 BLE writes derived from the actual length; empty when the size is invalid. */
+        /** The BLE write sizes ([framedChunks]: packet number + data, CRC32 in the last); empty when the size is invalid. */
         val chunkSizes: List<Int> = emptyList(),
         /** Total minus [INFO_BYTES]; expected 70-72 for a DER ECDSA P-256 signature. */
         val signatureBytes: Int = 0,
@@ -72,13 +72,45 @@ object ReplacementData {
         val expirationUtc: String? = null,
     )
 
-    /** Split a 608-610-byte blob into its BLE write packets (243-byte max). */
+    /**
+     * Split a 608-610-byte blob into its 243-byte data pieces (no packet number, no CRC). The pump's
+     * write format is [framedChunks]; this split is the shape of the readback's data packets.
+     */
     fun chunks(blob: ByteArray): List<ByteArray> {
         require(blob.size in MIN_BYTES..MAX_BYTES) {
             "replacement blob must be $MIN_BYTES-$MAX_BYTES bytes (538 info + 70-72 DER signature), " +
                 "got ${blob.size}"
         }
         return blob.toList().chunked(CHUNK_SIZE).map { it.toByteArray() }
+    }
+
+    /**
+     * The blob's **write** packets: each `[packetNum | up to 243 data]`, numbered from 1, over
+     * `blob || crc32Le(blob)`.
+     *
+     * e5332027 traffic is packet-numbered. The readback is `[packetNum | data]`, packets 1..N then
+     * `255 | status`, and a write of `00` — packet 0 — is the readback trigger. The blob write is the same
+     * shape, with the blob's CRC32 (IEEE, little-endian) appended: 244/244/128 bytes for a 609-byte
+     * blob, answered `FF 00`; a write without the CRC is answered `FF 02`. The CRC covers the blob
+     * only, not the packet numbers.
+     */
+    fun framedChunks(blob: ByteArray): List<ByteArray> {
+        val body = blob + crc32Le(blob)
+        return body.toList().chunked(CHUNK_SIZE)
+            .mapIndexed { i, chunk -> byteArrayOf((i + 1).toByte()) + chunk.toByteArray() }
+    }
+
+    /** CRC32 (IEEE, zlib polynomial) of the blob, little-endian — the 4 bytes the pump validates. */
+    fun crc32Le(data: ByteArray): ByteArray {
+        val crc = java.util.zip.CRC32()
+        crc.update(data)
+        val v = crc.value
+        return byteArrayOf(
+            (v and 0xFF).toByte(),
+            ((v shr 8) and 0xFF).toByte(),
+            ((v shr 16) and 0xFF).toByte(),
+            ((v shr 24) and 0xFF).toByte(),
+        )
     }
 
     /** Standard lowercase SHA-256 hex of the blob (shown in the UI and the REST preview). */
@@ -124,7 +156,7 @@ object ReplacementData {
                     "70-72-byte DER ECDSA signature = $MIN_BYTES-$MAX_BYTES bytes"
             },
             sha256 = sha256Hex(blob),
-            chunkSizes = if (sizeOk) chunks(blob).map { it.size } else emptyList(),
+            chunkSizes = if (sizeOk) framedChunks(blob).map { it.size } else emptyList(),
             signatureBytes = (blob.size - INFO_BYTES).coerceAtLeast(0),
             derSignatureOk = derSignatureLooksValid(blob),
             expirationUtc = expirationUtc(blob),
@@ -213,6 +245,72 @@ object ReplacementData {
         val code = value[0].toInt() and 0xFF
         val result = if (value.size >= 2) value[1].toInt() and 0xFF else 0
         return WriteAck(code, result)
+    }
+
+    // ---- Write-window classification -----------------------------------------------------------
+
+    /** One notification seen in a write window, classified. */
+    data class Note(val kind: Kind, val hex: String, val status: Int? = null) {
+        enum class Kind { PUSH_PACKET, PUSH_END, ACK, UNKNOWN }
+    }
+
+    /** What the notifications seen during a write say about the pump's verdict. */
+    data class AckWindow(
+        val notes: List<Note>,
+        /** Data packets of record pushes the pump sent during the write. */
+        val pushPackets: Int,
+        /** The first standalone `FF|status` (the write ack), if one arrived. */
+        val ack: WriteAck?,
+        /** A standalone `FF|status` with a non-zero status: the pump flagged the write. */
+        val rejected: Boolean,
+        /** A standalone `FF00` and no contradicting standalone: the transfer was accepted. */
+        val accepted: Boolean,
+    )
+
+    /**
+     * Classify the notifications seen while writing chunks.
+     *
+     * The 2-byte `FF|status` shape is used for **two** things: the pump's finalisation ack for the
+     * write, and the terminator of a stored-record push (`[packetNum | data]` … then `FF|readStatus`).
+     * A push can arrive in the middle of a write, and its terminator is indistinguishable from the ack
+     * by value alone. On 2026-12-04 the ack parser took that terminator (`FF00`) as a success while the
+     * pump's actual answer was a later standalone `FF01`. So classify by **sequence**: a 2-byte FF that
+     * follows data packets closes that push; a 2-byte FF with no open push is a standalone ack.
+     */
+    fun classifyWriteWindow(values: List<ByteArray>): AckWindow {
+        val notes = mutableListOf<Note>()
+        var pushOpen = false
+        var pushes = 0
+        var ack: WriteAck? = null
+        var rejected = false
+        var standaloneOk = false
+        for (v in values) {
+            val hex = v.joinToString("") { "%02X".format(it) }
+            if (v.size == 2 && (v[0].toInt() and 0xFF) == 0xFF) {
+                val w = parseWriteAck(v)!!
+                if (pushOpen) {
+                    notes += Note(Note.Kind.PUSH_END, hex, w.transferResult)
+                    pushOpen = false
+                } else {
+                    notes += Note(Note.Kind.ACK, hex, w.transferResult)
+                    if (ack == null) ack = w
+                    if (w.transferResult != 0) rejected = true else standaloneOk = true
+                }
+            } else if (v.size > 2) {
+                notes += Note(Note.Kind.PUSH_PACKET, hex.take(8) + "…")
+                pushOpen = true
+                pushes++
+            } else {
+                notes += Note(Note.Kind.UNKNOWN, hex)
+            }
+        }
+        return AckWindow(
+            notes = notes,
+            pushPackets = pushes,
+            ack = ack,
+            rejected = rejected,
+            accepted = standaloneOk && !rejected,
+        )
     }
 
     /**

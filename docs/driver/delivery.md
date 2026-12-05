@@ -16,9 +16,9 @@ All verified on an off-body saline bench. Amounts below are what the pump report
 | `stopTempBasal` | 0x8104 | ✅ Verified | cancels either form; verified live 2026-11-30 |
 | Bolus calculator / deliver | 0x8400 | ✅ Verified | **the calculator message is also the delivery command** |
 | `stopNormalBolus` | 0x8200 | ✅ Verified | stops an in-flight normal bolus |
-| `stopExtendedBolus` | 0x8201 | 🧪 Identified | not yet exercised. Extended-bolus *start* is ⛔ TBD (not built) |
+| `stopExtendedBolus` | 0x8201 | ✅ Verified | therapy number only → `0x8281`; stops a running extended part. The extended (dual) bolus is started by `0x8401` with its extended amount and minutes; both parts share one bolus id |
 | `stopCannulaFillBolus` | 0x8202 | ✅ Verified | stops a running cannula fill (answers `0x8282`; a no-op when nothing runs). The fill itself is capped at **0.70 U** (0.71 U and above are refused `0x13EE`) |
-| `startCannulaFill` | 0x820A | ✅ Verified | Therapy; volume UE2 (e.g. 0.70 U = `0x0046`) + `u8` reason 0 → `0x828A`; at most 0.70 U |
+| `startCannulaFill` | 0x820A | ✅ Verified | Therapy; volume UE2 (e.g. 0.70 U = `0x0046`) + `u8` reason (0 normal, 1 site replacement) → `0x828A`; at most 0.70 U; refused `0x13ED` with basal stopped |
 
 ### Temporary basal (0x8102 absolute / 0x8101 percent / 0x8104 stop) — verified live 2026-11-30
 
@@ -39,9 +39,12 @@ Measured pump limits (outside → NACK `0x13EE` `NackRangeCheckFailed`):
 
 | Field | Accepted | Refused (measured) | NACK debug fields |
 |-------|----------|--------------------|-------------------|
-| absolute rate | **0.00** (special zero rate) or **0.10–22.00 U/h** | 0.01–0.09 U/h, 22.01+ U/h | `debug1` = duration, `debug2` = rate, `debug3` = 2200 (max basal rate) |
+| absolute rate | **0.00** (special zero rate) or **0.10 U/h up to the configured max basal** (22.00 U/h at most) | 0.01–0.09 U/h, above max basal | `debug1` = duration, `debug2` = rate, `debug3` = max basal rate |
 | percent | **0–200 %** of the programmed pattern (0 % is a zero temp basal) | 201 % and above | duration, percent, max basal rate and the programmed rate |
-| duration | **30–1440 minutes** | 29, 1441 minutes | `debug1` = duration, `debug2` = rate, `debug3` = 2200 |
+| duration | **30–1440 minutes** | 29, 1441 minutes | `debug1` = duration, `debug2` = rate, `debug3` = max basal rate |
+
+The absolute limit is the max basal set with `setDeliveryLimits`, not a fixed 22.00 U/h: with max basal 10.00 U/h a
+10.01 U/h temp is refused (`debug2` = 1001, `debug3` = 1000) and 10.00 U/h is accepted. A refused temp is not logged.
 
 Behaviour measured on the bench:
 
@@ -97,6 +100,12 @@ With the closed loop on (`setClosedLoop 0x8009` = 1) the pump **doses by itself,
 attached**, and can set a high basal rate from calculator BG and carbs alone. Any delivery a driver commands then lands on top
 of the pump's own decisions. Check the loop flag (`pumpStatus` byte 44, [Status fields](status-fields.md))
 before every delivery command, and keep the loop setting written off.
+
+With no CGM the loop decides once per loop start, from the last calculator BG (a `0x8400`/`0x8401` with a
+BG) if it is under about 15 minutes old: a 30-minute override sized from (BG − target) ÷ ISF plus recent
+meal entries, less what it has delivered since its last decision. Switching the loop off ends the override
+about 4 s later; `therapyState` bits `0x4000` (loop on) and `0x0400` (override) clear by then
+([Status fields](status-fields.md)).
 
 TwiistOff keeps the loop **off** in its stored settings and writes it with every configure. While the
 status says the loop is on, every delivery start TwiistOff offers is blocked — start basal, temp
@@ -156,6 +165,15 @@ Measured on the bench 2026-12-04:
   `0x8104`. The log adds only `0x003A` (link dropped) and `0x0039` (session started).
 - **With basal stopped the pump refuses a bolus and a temp basal** (`0x13ED`, nothing logged): start basal
   first. TwiistOff's delivery gate blocks both while basal is stopped.
+- **Stopped basal vs a 0.00 U/h slot:** the basal rate (bytes 42–43), the net percent (41) and the net rate
+  (68–69) all read 0 in both cases. `therapyState` (bytes 26–29) bit `0x04` is set while the pattern runs,
+  in a 0.00 U/h slot too, and clear once basal is stopped. The pattern's slots follow the pump's local time
+  (UTC plus the offset set by `0x800B`): at 08:19 UTC with an offset of −6 h, the 02:00–02:30 slot ran.
+  A new offset moves the running slot at once: with basal running at 03:03 local, `0x800B` with the same
+  UTC and an offset one hour east switched the rate to the 04:00 slot's within 4 s, and back on the restore.
+  Each offset change raises notice bit 1 **System Time Updated** (no sound flag; clear with mask `0x0002`).
+- **`stopBasal` is not instant:** the pump can hold a "stopping" state for up to about 10 s, with the rate
+  still reading the pattern's; `therapyState` bit `0x2000` is set until the stop is done.
 - **A temp basal takes 0.01 U/h steps:** 0.11 U/h was accepted and reported back as 0.11 U/h. The range is
   unchanged (0, or 0.10 U/h up to the max basal rate).
 

@@ -50,6 +50,7 @@ class SetupRunner(
             selfTestPercent = session.selfTestPercent,
             primingStatus = session.primingStatus,
             basalRateUe2 = session.basalRateUe2,
+            basalRunning = session.basalRunning,
             primeVolumeUe2 = session.primeVolumeUe2,
             cassetteVolumeUe2 = session.cassetteVolumeUe2,
             registrationState = p.registrationState,
@@ -385,7 +386,7 @@ class SetupRunner(
             }
         }
         val record = current.verifyRecord()
-        val match = verifyRecord(record, source).getOrElse { e -> return fail(source, "basal", "verify command failed: ${e.message}") }
+        val match = verifyRecord(current, source).getOrElse { e -> return fail(source, "basal", "verify command failed: ${e.message}") }
         if (!match) {
             return fail(
                 source,
@@ -408,21 +409,23 @@ class SetupRunner(
 
     /**
      * `verifyTherapySettings` (0x800F, no prefix) with this app's record. Returns true for 01 (the pump
-     * holds exactly these settings), false for 00. Read-only; records the answer for the wizards.
+     * holds exactly these settings), false for 00. Read-only; records the answer for the wizards, and a
+     * `01` clears the "not written yet" mark of every setting the record proves ([SettingsLedger.verified]).
      */
     suspend fun verify(source: String): Result<Boolean> {
         if (!link.state.value.armed) return Result.failure(IllegalStateException("not armed"))
-        return verifyRecord(settings.current().verifyRecord(), source)
+        return verifyRecord(settings.current(), source)
     }
 
-    private suspend fun verifyRecord(record: ByteArray, source: String): Result<Boolean> {
-        val f = link.command(VERIFY_OPCODE, record).getOrElse { return Result.failure(it) }
+    private suspend fun verifyRecord(sent: PumpSettings, source: String): Result<Boolean> {
+        val f = link.command(VERIFY_OPCODE, sent.verifyRecord()).getOrElse { return Result.failure(it) }
         if (f.opcode != 0x808F || f.payload.isEmpty()) {
             val text = "verify: unexpected answer 0x%04X %s".format(f.opcode, f.payload.toHexString())
             progress.record(source, "verify", text)
             return Result.failure(IllegalStateException(text))
         }
         val match = f.payload[0].toInt() == 1
+        settings.markVerified(sent, match)
         progress.record(source, "verify", if (match) "verify=01: the pump holds this app's settings" else "verify=00: the pump's settings differ from this app's") {
             it.copy(lastVerifyMatch = match, therapyVerifyMismatch = !match)
         }
@@ -433,7 +436,10 @@ class SetupRunner(
     data class WriteBatch(val results: List<SettingWriteResult>, val verifyMatch: Boolean?, val configurationState: Long?) {
         val allAccepted: Boolean get() = results.all { it.accepted }
         val summary: String
-            get() = "${results.count { it.accepted }}/${results.size} writes accepted" +
+            get() = results.filter { !it.skipped }.let { sent -> "${sent.count { it.accepted }}/${sent.size} writes accepted" } +
+                results.filter { it.skipped }.let { kept ->
+                    if (kept.isEmpty()) "" else "; " + kept.joinToString { it.setting.title } + " unchanged, not rewritten"
+                } +
                 results.filter { !it.accepted }.let { bad -> if (bad.isEmpty()) "" else " (refused: " + bad.joinToString { "${it.setting.title}: ${it.outcome}" } + ")" } +
                 (configurationState?.let { "; configurationState 0x%04X".format(it) } ?: "") +
                 when (verifyMatch) { true -> "; verify 01"; false -> "; verify 00"; null -> "" }
@@ -446,6 +452,10 @@ class SetupRunner(
      * A refused write (NACK) is recorded and the run continues, so the report shows exactly which writes
      * landed; a write whose answer was lost (outcome unknown) ends the run, and the operator decides
      * whether to run it again. Writes the pump's firmware is too old for are skipped and reported.
+     *
+     * While basal runs the pump refuses the delivery-limits write (`0x13ED`), so it is handled by
+     * [LimitsWrite]: not rewritten when the pump holds the value, the whole run refused (nothing sent)
+     * when it does not, and settled by the closing verify when that is unknown.
      */
     suspend fun configure(source: String, onWrite: (SettingWriteResult) -> Unit = {}): Result<WriteBatch> {
         val g = gate(PairingFlow.Action.CONFIGURE)
@@ -463,14 +473,62 @@ class SetupRunner(
             progress.record(source, "configure", text)
             return Result.failure(IllegalStateException(text))
         }
+        limitsRefusal(PumpSettings.Setting.entries)?.let {
+            progress.record(source, "configure", it)
+            return Result.failure(IllegalStateException(it))
+        }
         progress.record(source, "configure", "configure: writing ${PumpSettings.Setting.entries.size} settings") {
             it.copy(configureReport = emptyList())
         }
-        val results = writeSettings(s, PumpSettings.Setting.entries, source, onWrite)
-        val batch = finishBatch(results, source)
-        if (batch.allAccepted && batch.verifyMatch == true) settings.markAllWritten()
-        progress.record(source, "configure", "configure: " + batch.summary) { it.copy(configureReport = results) }
+        val batch = writeBatch(s, PumpSettings.Setting.entries, source, onWrite)
+        progress.record(source, "configure", "configure: " + batch.summary) { it.copy(configureReport = batch.results) }
         return Result.success(batch)
+    }
+
+    /** How this batch handles the delivery-limits write on the pump as it is now. */
+    private fun limitsWrite(which: Collection<PumpSettings.Setting>): LimitsWrite =
+        if (PumpSettings.Setting.DELIVERY_LIMITS !in which) LimitsWrite.SEND
+        else LimitsWrite.decide(PumpConditions.basalRunning(link.state.value), settings.pumpHolds(PumpSettings.Setting.DELIVERY_LIMITS))
+
+    /** The refusal text when [which] would change the delivery limits on a delivering pump; null otherwise. */
+    private fun limitsRefusal(which: Collection<PumpSettings.Setting>): String? =
+        if (limitsWrite(which) == LimitsWrite.NEEDS_BASAL_STOPPED) LIMITS_NEED_BASAL_STOPPED else null
+
+    /**
+     * Write [order] of [s] (the delivery limits per [limitsWrite]), wait for the configuration state, and
+     * re-verify. Callers refuse [LimitsWrite.NEEDS_BASAL_STOPPED] first ([limitsRefusal]).
+     */
+    private suspend fun writeBatch(
+        s: PumpSettings,
+        order: List<PumpSettings.Setting>,
+        source: String,
+        onWrite: (SettingWriteResult) -> Unit = {},
+    ): WriteBatch {
+        val limits = PumpSettings.Setting.DELIVERY_LIMITS
+        val decision = limitsWrite(order)
+        val send = if (decision == LimitsWrite.SEND) order else order - limits
+        val results = writeSettings(s, send, source, onWrite).toMutableList()
+        val batch = finishBatch(results, source)
+        if (decision == LimitsWrite.SEND) return batch
+        val value = s.encode(limits).toHexString()
+        val r = when {
+            decision == LimitsWrite.SKIP_UNCHANGED ->
+                SettingWriteResult(limits, "unchanged: the pump already holds these limits, so they are not rewritten while basal runs", true, value, skipped = true)
+            batch.verifyMatch == true ->
+                SettingWriteResult(limits, "unchanged (verify 01): the pump holds these limits, so they are not rewritten while basal runs", true, value, skipped = true)
+            else ->
+                SettingWriteResult(
+                    limits,
+                    "not written: the pump refuses delivery limits while basal runs, and verify did not confirm it holds these. " +
+                        "Change them with basal stopped: $LIMITS_WIZARD_HINT",
+                    false,
+                    value,
+                )
+        }
+        results += r
+        onWrite(r)
+        progress.record(source, "settings-write", "${limits.title} (0x%04X): %s".format(limits.opcode, r.outcome))
+        return batch.copy(results = results.toList())
     }
 
     /**
@@ -506,11 +564,29 @@ class SetupRunner(
             progress.record(source, "settings", text)
             return Result.failure(IllegalStateException(text))
         }
+        limitsRefusal(which)?.let {
+            val text = "saved in the app; not written: $it"
+            progress.record(source, "settings", text)
+            return Result.failure(IllegalStateException(text))
+        }
         val order = which.sortedWith(compareBy({ it != PumpSettings.Setting.DELIVERY_LIMITS }, { it.ordinal }))
-        val results = writeSettings(settings.current(), order, source)
-        val batch = finishBatch(results, source)
-        progress.record(source, "settings", "settings: " + batch.summary) { it.copy(configureReport = results) }
+        val batch = writeBatch(settings.current(), order, source)
+        progress.record(source, "settings", "settings: " + batch.summary) { it.copy(configureReport = batch.results) }
         return Result.success(batch)
+    }
+
+    /**
+     * The "Change delivery limits" write, with basal stopped: the delivery limits plus every setting still
+     * marked unwritten (the basal and carb patterns carry the max basal rate), limits first, then
+     * re-verify. Refused while basal runs: the pump would refuse the limits.
+     */
+    suspend fun writeLimits(source: String): Result<WriteBatch> {
+        if (PumpConditions.basalRunning(link.state.value)) {
+            val text = "not written: basal is running, and the pump refuses delivery limits while it runs. Suspend insulin delivery first."
+            progress.record(source, "settings", text)
+            return Result.failure(IllegalStateException(text))
+        }
+        return writeStored(settings.unwritten.value + PumpSettings.Setting.DELIVERY_LIMITS, source)
     }
 
     private suspend fun writeSettings(
@@ -524,8 +600,9 @@ class SetupRunner(
         for ((i, setting) in which.withIndex()) {
             val value = s.encode(setting)
             check(value.size == setting.valueLength) { "${setting.title} encodes to ${value.size} bytes, expected ${setting.valueLength}" }
-            val r = if (!RisGate.supported(setting.opcode, ris)) {
-                SettingWriteResult(setting, "skipped: the pump's firmware (RIS ${RisGate.format(ris)}) predates 0x%04X".format(setting.opcode), false, value.toHexString())
+            val notSent = RisGate.notSentReason(setting.opcode, ris)
+            val r = if (notSent != null) {
+                SettingWriteResult(setting, "skipped: $notSent", false, value.toHexString())
             } else {
                 when (val o = link.sendTherapy(setting.opcode, value)) {
                     is TherapyOutcome.Accepted -> SettingWriteResult(setting, "accepted", true, value.toHexString())
@@ -535,7 +612,7 @@ class SetupRunner(
                 }
             }
             results += r
-            if (r.accepted) settings.markWritten(setting)
+            if (r.accepted) settings.markWritten(setting, r.valueHex)
             onWrite(r)
             progress.record(source, "settings-write", "${setting.title} (0x%04X, %d B): %s".format(setting.opcode, value.size, r.outcome)) {
                 it.copy(configureReport = results.toList())
@@ -642,29 +719,27 @@ class SetupRunner(
 
     /**
      * Battery change, keeping the cassette: batteryChange 0x8805 (therapy number only) before the battery
-     * comes out (cassetteChange 0x8804 on firmware older than RIS 13.54). Refused while basal runs: stop
-     * basal first. What 0x8805 does on the pump itself is not yet confirmed on the bench.
+     * comes out. Refused while basal runs: stop basal first. Refused on pump firmware below RIS messages
+     * 13.54 ([RisGate]): nothing else is sent in its place. What 0x8805 does on the pump itself is not yet
+     * confirmed on the bench.
      */
     suspend fun batteryChange(source: String): Result<String> {
         conditions().refusal(PumpConditions.CommandClass.CHANGE_MODE)?.let { return fail(source, "battery-change", it) }
-        if ((link.state.value.basalRateUe2 ?: 0) > 0) {
+        if (link.state.value.basalRunning) {
             return fail(source, "battery-change", "basal is running: stop basal (Suspend Insulin Delivery) first")
         }
-        val ris = link.state.value.risMessagesVersion
-        val opcode = if (RisGate.supported(BATTERY_CHANGE_OPCODE, ris)) BATTERY_CHANGE_OPCODE else CASSETTE_CHANGE_OPCODE
-        val o = link.sendTherapy(opcode, ByteArray(0))
+        batteryChangeRefusal(link.state.value.risMessagesVersion)?.let { return fail(source, "battery-change", it) }
+        val o = link.sendTherapy(BATTERY_CHANGE_OPCODE, ByteArray(0))
         return outcome(
             source, "battery-change", o,
-            "%s accepted (0x%04X): remove the cassette, change the battery, attach the same cassette".format(
-                if (opcode == BATTERY_CHANGE_OPCODE) "batteryChange" else "cassetteChange (older firmware)", opcode,
-            ),
+            "batteryChange accepted (0x8805): remove the cassette, change the battery, attach the same cassette",
         ) { it.copy(recovery = it.recovery.copy(changeCommandSent = true)) }
     }
 
     /** cassetteChange 0x8804 (therapy number only): tell the pump a cassette change starts. Stop basal first. */
     suspend fun cassetteChange(source: String): Result<String> {
         conditions().refusal(PumpConditions.CommandClass.CHANGE_MODE)?.let { return fail(source, "cassette-change", it) }
-        if ((link.state.value.basalRateUe2 ?: 0) > 0) {
+        if (link.state.value.basalRunning) {
             return fail(source, "cassette-change", "basal is running: stop basal (Suspend Insulin Delivery) first")
         }
         val o = link.sendTherapy(CASSETTE_CHANGE_OPCODE, ByteArray(0))
@@ -950,6 +1025,15 @@ class SetupRunner(
         const val CANNULA_FILL_MAX_UE2 = 70
         const val SILENCE_ALARMS_OPCODE = 0x0700
         const val BATTERY_CHANGE_OPCODE = 0x8805
+
+        /**
+         * Why a battery change is refused on pump firmware [risMessages] (below 13.54), or null when it may be
+         * sent. Nothing is sent in its place.
+         */
+        fun batteryChangeRefusal(risMessages: Int?): String? =
+            RisGate.notSentReason(BATTERY_CHANGE_OPCODE, risMessages)?.let {
+                "batteryChange $it, and sends nothing in its place"
+            }
         const val CASSETTE_CHANGE_OPCODE = 0x8804
         const val ADJUST_VOLUME_OPCODE = 0x8002
         const val CLEAR_ALERT_OPCODE = 0x0400
@@ -966,5 +1050,16 @@ class SetupRunner(
 
         /** A startBasal counts as done for this long, until the status shows the rate. */
         const val BASAL_START_WINDOW_MS = 20_000L
+
+        /** Where to change the delivery limits on a delivering pump (the wizard, and its REST routes). */
+        const val LIMITS_WIZARD_HINT =
+            "open Change delivery limits (Recovery), or over REST: POST /pump/stop-basal, POST /settings/write-limits, " +
+                "POST /pump/resume-basal."
+
+        /** Why a batch that changes the delivery limits is refused while basal runs. */
+        const val LIMITS_NEED_BASAL_STOPPED =
+            "the delivery limits differ from the pump's, and the pump takes new delivery limits only with basal " +
+                "stopped (it refuses setDeliveryLimits 0x800A with 0x13ED while basal runs). Nothing was sent. To change " +
+                "them: $LIMITS_WIZARD_HINT"
     }
 }

@@ -1,13 +1,21 @@
 # Status
 
-*As of 2026-12-03. One pump unit, off-body, saline bench.*
+*As of 2026-12-04. One pump unit, off-body, saline bench, pump firmware RIS messages 13.76 / events 14.32.*
 
 **In one paragraph:** everything on the *therapy* surface a simple ("dumb pump") driver needs — bolus,
 temp basal, basal, settings, cassette fill and prime, clock, history and alarm recovery — is verified on
 the bench, **given a valid key (LTSS)**. TwiistOff walks it with a cassette set-up wizard (including a
 one-run **Configure pump** of all 20 settings) and recovery wizards. What stops anyone else from driving
 a brand-new pump is that obtaining that key outside the vendor's registration is not solved, and a
-provisioning blob written by TwiistOff has never been adopted by the pump.
+provisioning-blob write in the pump's framed format has not yet been run from TwiistOff on the bench.
+
+> **Tested pump firmware.** TwiistOff is tested on one pump firmware only: **RIS messages 13.76, events 14.32**. A pump on older or
+> newer firmware may behave differently, and that could break TwiistOff in ways it cannot detect. New pumps
+> may ship on older firmware, which the manufacturer's app updates when it pairs the pump. TwiistOff does
+> not update pump firmware. On any other firmware it shows an **untested pump firmware** warning on the
+> phone and in `GET /status`, `GET /pump/ready`, `GET /pump/state` and `GET /pump/conditions`; it still
+> reads status.
+> More in [What a driver needs](driver/index.md#tested-firmware).
 
 | Tag | Meaning |
 |-----|---------|
@@ -41,30 +49,29 @@ provisioning blob written by TwiistOff has never been adopted by the pump.
 | Extended / dual bolus | ⛔ TBD | start path not mapped; only the stop opcode is known |
 | Cannula fill `0x820A` | ✅ Verified | 0.10 U and 0.70 U filled on the bench; the pump caps a fill at 0.70 U. [Commands](driver/commands.md) |
 | Stop cannula fill `0x8202` | ✅ Verified | stopped a 0.70 U fill at 0.11 U; accepted as a no-op when nothing runs |
-| Settings writes (all 20: patterns, delivery limits, insulin model, closed loop, alerts, audio, CGM, loop targets) | ✅ Verified | one Configure run, or one setting at a time; checked with `verifyTherapySettings`. While basal runs the pump refuses the delivery-limits write `0x800A` (the others land), so a Configure on a delivering pump reports that one refusal; with basal stopped it is accepted. Settings export / import moves the app's copy between phones. [Setup and recovery §6.0](driver/setup-and-recovery.md#60-configure-the-20-settings-writes) |
+| Settings writes (all 20: patterns, delivery limits, insulin model, closed loop, alerts, audio, CGM, loop targets) | ✅ Verified | one Configure run, or one setting at a time; checked with `verifyTherapySettings`. While basal runs the pump refuses the delivery-limits write `0x800A` (the others land), so TwiistOff does not send it then: an unchanged limits setting is left alone, and a change goes through the Change delivery limits wizard (stop basal, write, verify, start basal). Settings export / import moves the app's copy between phones. [Setup and recovery §6.0](driver/setup-and-recovery.md#60-configure-the-20-settings-writes) |
 | `alarmReset 0x0D00` | ✅ Verified | restarts the pump; only while a resettable alarm is active |
 | `silenceAlarms 0x0700` | 🧪 Identified | payload = therapy number only; sent that way by TwiistOff (alarm wizard, Pump tools, `/pump/silence`) but not yet sent on the bench |
 | `0x0E00`–`0x0E02` acknowledge notification audio | unsupported | refused by the pump as invalid; TwiistOff never sends them |
 | `setMaxBasalRate` / `setMaxBolus` / quiet mode | 🧪 Identified | |
-| Battery change keeping the cassette (`batteryChange 0x8805`) | 🟡 Partial | accepted once; the battery-change wizard walks the sequence; pump-side effect TBD. Needs RIS 13.54+ (`0x8804` on older firmware) |
-| Firmware gates (minimum RIS version per command) | ✅ Built | read from `e5332001`; this unit (13.76) gates nothing. [Command catalogue](driver/commands.md#firmware-gates) |
+| Battery change keeping the cassette (`batteryChange 0x8805`) | 🟡 Partial | accepted once; the battery-change wizard walks the sequence; pump-side effect TBD. TwiistOff sends it only on RIS messages 13.54 or later; below that it refuses the battery change and sends nothing in its place |
+| Firmware gates (minimum RIS version per command) | ✅ Built | read from `e5332001`; below a command's minimum TwiistOff does not send it. Only 13.76 has been run, so the minimums themselves are untested; this unit gates nothing. [Command catalogue](driver/commands.md#firmware-gates) |
+| Untested-firmware warning | ✅ Built | any firmware other than RIS messages 13.76 / events 14.32 raises a warning (banner, Monitor, Pump tools, `firmwareWarning` over REST); it blocks nothing. [Tested firmware](driver/index.md#tested-firmware) |
 | `setTime 0x800B` | ✅ Verified | |
 | Event-log read (therapy log) + decoding of bolus, alarm/alert/notice, audio, snapshot, settings records | ✅ Verified | 143 record types catalogued: 65 with a known meaning, 78 not yet understood (mostly engineering log); plus which command writes which record. [History](driver/history-log-records.md) |
 | Event-log read (engineering log) | ⛔ TBD | reachable by a hand-built command only; undecoded |
-| Provisioning-blob write | 🟡 Partial | acknowledged (armed and in pairing mode) and reads back in full, but **not adopted** |
-| Provisioning end to end (blob adoption, blob-to-pump binding) | ⛔ TBD | open |
+| Provisioning-blob write | 🧪 Identified | write format known (packet numbers + CRC32; a correctly framed write is adopted) and built; TwiistOff's framed write not yet bench-tested. Readback ✅ in full |
+| Provisioning end to end (a TwiistOff-written blob adopted, blob-to-pump binding) | ⛔ TBD | open |
 | Firmware update | out of scope | not a driver surface |
 
 ## Real looping drivers
 
 | Driver | State | Notes |
 |--------|-------|-------|
-| [AndroidAPS](drivers/androidaps.md) | Pass 1 in progress | not ready to loop |
-| [Loop](drivers/loop.md) | Pass 1 in progress | not ready to loop; the driver is the iOS pump kit TwiistKit |
-| [Trio](drivers/trio.md) | Not started | will use TwiistKit; comes after the first TwiistKit pass |
+| [AndroidAPS](drivers/androidaps.md) | In progress; delivery locked | not ready to loop; code not public yet |
 
-Each started driver is built to run for bench debugging with your own pump's key (LTSS). What stops anyone else
-from using one is the key, not the driver: see the provisioning rows above.
+The driver is built to run for bench debugging with your own pump's key (LTSS). What stops anyone else
+from using it is the key, not the driver: see the provisioning rows above.
 [Real looping drivers](drivers/index.md) has the details.
 
 ## Open questions (protocol)
@@ -73,9 +80,10 @@ Each item is **TBD** with the one thing that is missing.
 
 - **Obtaining an LTSS.** The whole channel is sealed with keys derived from it; a driver consumes one
   but cannot mint one. *Missing:* an owner-usable way to provision the key for a pump you own.
-- **Blob adoption.** A written blob is acknowledged and reads back, but the pump keeps its previous blob,
-  and whether the pump binds its credentials to one unit is unknown. *Missing:* what makes the pump
-  commit a blob.
+- **Blob adoption from TwiistOff.** The write format is known and a correctly framed write is adopted,
+  but TwiistOff's framed write has not been run on the bench pump; whether the pump binds its
+  credentials to one unit is unknown. *Missing:* a TwiistOff write answered `FF 00` whose readback
+  matches.
 - **Extended / dual bolus** start path.
 - **`silenceAlarms`, max basal/bolus setters, quiet mode** — bench acceptance and effect.
 - **The `loopStatus` middle fields** (notice / alert bits, presets, target override) with the loop on.

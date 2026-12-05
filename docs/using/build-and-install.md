@@ -8,7 +8,10 @@
   which bundles both.
 - An Android phone with Bluetooth LE, **Android 9 (API 28) or newer**. Android 12+ uses the
   `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` runtime permissions; Android 9–11 uses location permission for
-  scanning. The app asks for what it needs on first launch.
+  scanning. The app asks for what it needs on first launch. Reconnecting to the bonded pump is a direct
+  connect, not a scan: it needs `BLUETOOTH_CONNECT` on Android 12+ and no runtime permission before.
+  It also asks for notifications, the battery-optimisation exemption and exact alarms, as AndroidAPS does
+  ([Permissions and files](permissions-and-files.md)).
 - A **real device**: emulators do not provide a usable Bluetooth radio.
 - Optional: `adb` on a computer, for installing, logcat and the debug REST bridge.
 

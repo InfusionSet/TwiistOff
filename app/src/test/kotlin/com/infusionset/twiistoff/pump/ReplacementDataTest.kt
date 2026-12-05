@@ -108,7 +108,7 @@ class ReplacementDataTest {
         assertTrue(p.valid)
         assertNull(p.error)
         assertEquals(609, p.size)
-        assertEquals(listOf(243, 243, 123), p.chunkSizes)
+        assertEquals(listOf(244, 244, 128), p.chunkSizes)
         assertEquals(71, p.signatureBytes)
         // SHA-256 of bytes 0x00, 0x01, ... (i % 256), computed independently of this code.
         assertEquals("e17d3c7364b6f1a6808ad7796a01c266eb3c0159b72210c94a8dfed24ae6d19d", p.sha256)
@@ -123,13 +123,13 @@ class ReplacementDataTest {
         assertTrue(p608.valid)
         assertEquals(70, p608.signatureBytes)
         assertTrue(p608.derSignatureOk)
-        assertEquals(listOf(243, 243, 122), p608.chunkSizes)
+        assertEquals(listOf(244, 244, 127), p608.chunkSizes)
 
         val p610 = ReplacementData.preview(withDerSignature(synthetic(610)).joinToString("") { "%02X".format(it) })
         assertTrue(p610.valid)
         assertEquals(72, p610.signatureBytes)
         assertTrue(p610.derSignatureOk)
-        assertEquals(listOf(243, 243, 124), p610.chunkSizes)
+        assertEquals(listOf(244, 244, 129), p610.chunkSizes)
     }
 
     @Test
@@ -314,5 +314,57 @@ class ReplacementDataTest {
         assertFalse(ReplacementData.parseWriteAck(byteArrayOf(0x01, 0x00))!!.adopted)          // wrong code
         assertTrue(ReplacementData.parseWriteAck(byteArrayOf(0xFF.toByte()))!!.adopted)        // lone FF = FF00
         assertNull(ReplacementData.parseWriteAck(ByteArray(0)))
+    }
+
+    /** Write packets are `[n | data]`, n from 1, over the blob plus its CRC32 little-endian. */
+    @Test
+    fun writePacketsArePacketNumberedFromOne() {
+        val blob = synthetic(609)
+        val frames = ReplacementData.framedChunks(blob)
+        // blob (609) + CRC32 (4) = 613 data bytes -> [n | 243] x2, [n | 127] = 244/244/128
+        assertEquals(listOf(244, 244, 128), frames.map { it.size })
+        assertEquals(listOf(1.toByte(), 2.toByte(), 3.toByte()), frames.map { it[0] })
+        val reassembled = frames.map { it.copyOfRange(1, it.size) }.reduce { a, b -> a + b }
+        assertArrayEquals(blob + ReplacementData.crc32Le(blob), reassembled)
+        // The 4 trailing bytes are crc32(blob) little-endian.
+        val crc = reassembled.copyOfRange(reassembled.size - 4, reassembled.size)
+        assertArrayEquals(ReplacementData.crc32Le(blob), crc)
+    }
+
+    /** A record push's terminator must not be read as the write ack. */
+    @Test
+    fun writeWindowIgnoresPushTerminatorAndTakesTheRealAck() {
+        val pushPacket = ByteArray(244) { 0x11 }  // [packetNum | data]
+        val w = ReplacementData.classifyWriteWindow(
+            listOf(pushPacket, pushPacket, pushPacket, byteArrayOf(0xFF.toByte(), 0x00), byteArrayOf(0xFF.toByte(), 0x01)),
+        )
+        assertEquals(3, w.pushPackets)
+        assertEquals(ReplacementData.Note.Kind.PUSH_END, w.notes[3].kind)
+        assertEquals(ReplacementData.Note.Kind.ACK, w.notes[4].kind)
+        assertEquals("FF01", w.ack!!.hex)
+        assertTrue(w.rejected)
+        assertFalse(w.accepted)
+    }
+
+    /** A standalone FF00 with no push is the normal accepted write. */
+    @Test
+    fun writeWindowStandaloneFF00IsAccepted() {
+        val w = ReplacementData.classifyWriteWindow(listOf(byteArrayOf(0xFF.toByte(), 0x00)))
+        assertEquals(0, w.pushPackets)
+        assertEquals("FF00", w.ack!!.hex)
+        assertTrue(w.accepted)
+        assertFalse(w.rejected)
+    }
+
+    /** A push alone (no standalone ack) leaves the verdict unconfirmed rather than accepted. */
+    @Test
+    fun writeWindowPushOnlyIsNotAnAck() {
+        val w = ReplacementData.classifyWriteWindow(
+            listOf(ByteArray(244) { 0x22 }, byteArrayOf(0xFF.toByte(), 0x00)),
+        )
+        assertEquals(1, w.pushPackets)
+        assertNull(w.ack)
+        assertFalse(w.accepted)
+        assertFalse(w.rejected)
     }
 }

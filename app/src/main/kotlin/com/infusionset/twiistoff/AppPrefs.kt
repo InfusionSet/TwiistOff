@@ -84,8 +84,14 @@ class AppPrefs(context: Context) {
         sp.edit().putBoolean(KEY_AUTO_RECONNECT, false).putString(KEY_AUTO_RECONNECT_OFF_REASON, reason).apply()
     }
 
+    /** True once the first-run permissions prompt was shown; the Connect page keeps a card while any is missing. */
+    var permissionsPromptShown: Boolean
+        get() = sp.getBoolean(KEY_PERMISSIONS_PROMPT, false)
+        set(v) = sp.edit().putBoolean(KEY_PERMISSIONS_PROMPT, v).apply()
+
     companion object {
         const val NAME = "twiistoff"
+        private const val KEY_PERMISSIONS_PROMPT = "permissions_prompt_shown_v1"
         private const val KEY_PUMP_ADDRESS = "last_pump_address"
         private const val KEY_PUMP_NAME = "last_pump_name"
         private const val KEY_AUTO_RECONNECT = "auto_reconnect"

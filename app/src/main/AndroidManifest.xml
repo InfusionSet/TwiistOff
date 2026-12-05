@@ -3,6 +3,13 @@
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Notifications (runtime permission from Android 13): pump alarms, alerts and status. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The one-tap "ignore battery optimisation" dialog, so Android does not pause the app in the background. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- "Alarms & reminders" (exact alarms, Android 12+): reminders and alarms that ring on time. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
     <!-- Android 12+ (API 31+): scanning never derives physical location. -->
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"

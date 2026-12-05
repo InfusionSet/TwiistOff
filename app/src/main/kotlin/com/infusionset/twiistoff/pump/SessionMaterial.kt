@@ -34,6 +34,13 @@ internal class SessionMaterial {
     /** Monotonic count of decrypted `pumpStatus` (0x0200) frames, used to wait for freshness. */
     var statusCount: Long = 0
 
+    /**
+     * Monotonic count of decrypted pushes of any kind (pumpStatus, cgmStatus, loopStatus). The arm handshake
+     * waits on this one: a pump with an unanswered cgmStatus or loopStatus push resends that push, even to a
+     * new session, and sends no pumpStatus until it is answered, yet the push still proves the new keys.
+     */
+    var pushCount: Long = 0
+
     /** True while a command is awaiting its response (status frames must not re-sync the token). */
     @Volatile
     var inFlight: Boolean = false
@@ -59,6 +66,7 @@ internal class SessionMaterial {
         chainToken = 0
         chainStarted = false
         statusCount = 0
+        pushCount = 0
         inFlight = false
         armedLtss = ""
     }
@@ -66,5 +74,5 @@ internal class SessionMaterial {
     /** True when no session material is held; the reset contract is "this must be true after clear". */
     fun isEmpty(): Boolean =
         channel == null && appSeq == 0L && chainToken == 0 && !chainStarted &&
-            statusCount == 0L && !inFlight && armedLtss.isEmpty()
+            statusCount == 0L && pushCount == 0L && !inFlight && armedLtss.isEmpty()
 }

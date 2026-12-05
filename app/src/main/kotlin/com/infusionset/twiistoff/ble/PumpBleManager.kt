@@ -100,7 +100,8 @@ class PumpBleManager(context: Context) {
     private val scanDisposable = CompositeDisposable()
     private var connectionDisposable: Disposable? = null
     private val stateDisposable = CompositeDisposable()
-    private val notifyDisposables = HashMap<String, Disposable>()
+    // Written from the main thread (notify error handlers) and from REST/coroutine threads (disconnect).
+    private val notifyDisposables = java.util.concurrent.ConcurrentHashMap<String, Disposable>()
 
     private var connection: RxBleConnection? = null
     private var gattCharacteristics: Map<String, android.bluetooth.BluetoothGattCharacteristic> = emptyMap()
@@ -346,8 +347,12 @@ class PumpBleManager(context: Context) {
         connectionDisposable?.dispose()
         connectionDisposable = null
         stateDisposable.clear()
-        clearSession()
-        _status.update { it.copy(state = LinkState.DISCONNECTED) }
+        try {
+            clearSession()
+        } finally {
+            // The link is gone either way: never leave the app reporting CONNECTED.
+            _status.update { it.copy(state = LinkState.DISCONNECTED) }
+        }
     }
 
     /** Disconnect and connect again to the same address (the bonded identity resolves the rotating address). */
@@ -358,8 +363,7 @@ class PumpBleManager(context: Context) {
     }
 
     private fun clearSession() {
-        notifyDisposables.values.forEach { it.dispose() }
-        notifyDisposables.clear()
+        disposeAll(notifyDisposables)
         _subscribed.value = emptySet()
         authRetry.clear()
         connection = null
@@ -415,7 +419,7 @@ class PumpBleManager(context: Context) {
             Timber.tag(TAG).i("MTU requested=$mtu granted=$granted")
             granted
         }.recoverCatching { e ->
-            val kept = MtuPolicy.afterFailedRequest(mtu, alreadyNegotiated) ?: throw e
+            val kept = MtuPolicy.afterFailedRequest(mtu, alreadyNegotiated, (e as? BleGattException)?.status) ?: throw e
             Timber.tag(TAG).w("MTU repeat request rejected (${describe(e)}); link already at $kept, keeping it")
             kept
         }.onFailure { Timber.tag(TAG).e(it, "mtu: failed: ${describe(it)}") }

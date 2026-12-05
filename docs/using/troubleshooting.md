@@ -17,6 +17,7 @@ errors and traps are in [REST API §7](rest-api.md#7-errors-traps-and-gotchas).
 | Registration stage stays blocked | By design: registration needs the official app. Skip it for an already-registered pump; it never blocks arming once a key is present. |
 | Arm fails: "MTU" | Granted ATT MTU is not 247; reconnect (or `POST /mtu?value=247`). |
 | Arm fails: "handshake not confirmed" | Wrong key for this unit, a stale link, or new session material: disconnect → connect → arm. Nothing is left armed. |
+| The app stops answering while another app is in front or the screen is off; status arrives late, in a burst | Android paused the app in the background. Menu › **Permissions & files**: allow **Ignore battery optimisation**, and check **Background use** is not restricted ([Permissions and files](permissions-and-files.md)). |
 | Commands suddenly unanswered, status still arrives | The pump rebooted (after `alarmReset`, or on its own); the old session no longer answers commands. TwiistOff re-arms once on the same link by itself, and once more if a command still goes unanswered; the activity line under the bottom buttons shows it. If `commandPath` (in `GET /pump/state`) shows `REARM_FAILED`, press **Reconnect** (or `POST /setup/reconnect`): it re-arms on the same link even when the link is up, and checks the pump answers. |
 | A command failed and the phone said why | The alert names the reason in plain words: a refusal by the pump (with the pump's own message, e.g. "Pump rejected the command. (5101)"), no answer ("it may or may not have run; not resent": check status and History before sending again), or the app holding it back (which condition, and what to do). The same text is in `GET /pump/activity`. |
 
@@ -38,5 +39,5 @@ errors and traps are in [REST API §7](rest-api.md#7-errors-traps-and-gotchas).
 
 | Symptom | Cause / fix |
 |---|---|
-| Blob write refused ("not armed") | `POST /setup/write-blob` needs an armed session; for a pairing-mode write use `POST /pump/replacement?unarmed=true`. Either way, an acknowledged write has not so far been adopted by the pump. |
+| Blob write refused ("not armed") | `POST /setup/write-blob` needs an armed session; for a pairing-mode write use `POST /pump/replacement?unarmed=true`. Either way, the write counts only when the pump answers `FF 00` and a readback returns the new blob; TwiistOff's framed write is not yet bench-tested. |
 | Readback timeout (0 notifications) | The pump needs the trigger write-without-response to `e5332027` (the default on `GET /pump/replacement/readback`) and MTU 247 (MTU 23 truncates the push). Check bond, notifications and MTU. |

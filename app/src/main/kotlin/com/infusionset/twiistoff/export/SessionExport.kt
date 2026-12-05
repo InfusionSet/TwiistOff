@@ -14,7 +14,7 @@ import com.infusionset.twiistoff.ble.ScannedDevice
 import com.infusionset.twiistoff.ble.WellKnownUuids
 import com.infusionset.twiistoff.log.LogBuffer
 import com.infusionset.twiistoff.protocol.toHex
-import java.io.File
+import com.infusionset.twiistoff.system.AppSystem
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -27,7 +27,6 @@ import java.util.Locale
 object SessionExport {
 
     private const val MAX_COPY_CHARS = 400_000
-    private const val KEEP_FILES = 5
 
     fun buildReport(ble: PumpBleManager): String {
         val st: ConnectionStatus = ble.status.value
@@ -111,14 +110,14 @@ object SessionExport {
             full.takeLast(MAX_COPY_CHARS)
     }
 
-    /** Writes the report to cache and returns a ready-to-launch share-sheet chooser intent. */
-    fun buildShareIntent(context: Context, ble: PumpBleManager): Intent {
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(KEEP_FILES - 1)?.forEach { it.delete() }
+    /**
+     * Writes the report into the data folder's `exports/` (kept there, and copied to the chosen folder if one
+     * is set) and returns a ready-to-launch share-sheet chooser intent.
+     */
+    fun buildShareIntent(context: Context, ble: PumpBleManager, system: AppSystem): Intent {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val serial = ble.status.value.name?.filter { it.isLetterOrDigit() }?.takeIf { it.isNotEmpty() }
-        val file = File(dir, "twiistoff-session-${serial?.let { "$it-" } ?: ""}$stamp.txt")
-        file.writeText(buildReport(ble), Charsets.UTF_8)
+        val file = system.saveExport("twiistoff-session-${serial?.let { "$it-" } ?: ""}$stamp.txt", buildReport(ble))
 
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val send = Intent(Intent.ACTION_SEND).apply {

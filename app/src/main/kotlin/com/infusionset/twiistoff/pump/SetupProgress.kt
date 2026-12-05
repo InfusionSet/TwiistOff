@@ -103,10 +103,13 @@ class SetupProgress {
 /** One settings write and what the pump answered. */
 data class SettingWriteResult(
     val setting: PumpSettings.Setting,
-    /** "accepted", "NACK <name>", "outcome unknown", "not sent: <reason>". */
+    /** "accepted", "NACK <name>", "outcome unknown", "not sent: <reason>", "unchanged: ...". */
     val outcome: String,
+    /** The pump holds this value: it accepted the write, or ([skipped]) it already held it. */
     val accepted: Boolean,
     val valueHex: String,
+    /** Not sent because the pump already holds this value (the delivery limits while basal runs). */
+    val skipped: Boolean = false,
 )
 
 /** The operator's answers in the recovery wizards, and the recovery commands this app has sent. */
@@ -119,7 +122,7 @@ data class RecoveryChoices(
     val lineFixed: Boolean? = null,
     /** stopBasal accepted in this recovery. */
     val basalStopped: Boolean = false,
-    /** batteryChange 0x8805 (or cassetteChange 0x8804 on older firmware) accepted in this recovery. */
+    /** batteryChange 0x8805 or cassetteChange 0x8804 accepted in this recovery. */
     val changeCommandSent: Boolean = false,
     /** alarmReset 0x0D00 accepted in this recovery (the pump restarts). */
     val alarmResetSent: Boolean = false,

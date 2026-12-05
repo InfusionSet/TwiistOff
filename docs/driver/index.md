@@ -8,8 +8,8 @@ the status it must read, the alarms it must handle, set-up and recovery, deliver
 commands and a state model. It describes behaviour observed on one pump on an off-body saline bench;
 nothing here is manufacturer documentation. Field names are working names.
 
-Real drivers for AndroidAPS and Loop (with Trio to follow) are being written against this
-reference; where each one stands is on [Real looping drivers](../drivers/index.md).
+A real driver for AndroidAPS is being written against this reference; where it stands is on
+[Real looping drivers](../drivers/index.md).
 
 **Verification states and the TBD convention.** Every claim in this section carries one of the tags
 below. Where something is genuinely unknown it is marked **TBD** with a one-line note of what is
@@ -34,6 +34,20 @@ missing, so it is always clear what is known and where the gap is.
   own; it cannot register a fresh pump. This is the single headline gap for every driver, and the
   reason none of them can be used beyond the bench by anyone else yet.
 - **The 6-digit label PIN** printed on the pump — the BLE passkey for bonding (§1).
+
+## Tested firmware
+
+TwiistOff is tested on one pump firmware only: **RIS messages 13.76, events 14.32**. A pump on older or
+newer firmware may behave differently, and that could break TwiistOff in ways it cannot detect. New pumps
+may ship on older firmware, which the manufacturer's app updates when it pairs the pump. TwiistOff does
+not update pump firmware. On any other firmware it shows an **untested pump firmware** warning on the
+phone and in `GET /status`, `GET /pump/ready`, `GET /pump/state` and `GET /pump/conditions`; it still
+reads status.
+
+A driver should read the version block (`e5332001`, [Status fields](status-fields.md#ris-version-block-e5332001))
+after every arm and treat any other firmware as untested. Every command, payload and status field in this
+reference was observed on 13.76 / 14.32. For the commands TwiistOff holds back below a minimum version, see
+[Firmware gates](commands.md#firmware-gates).
 
 ## What a driver needs, layer by layer
 
@@ -79,4 +93,4 @@ executable spec a driver can be compared against.
 
 **Where the guessing still is:** the ⛔ **TBD** items are collected on the [Status](../status.md) page and
 tagged inline throughout. The big ones are LTSS provisioning (above) and whether a written replacement
-blob is actually *adopted* by the pump.
+blob write from TwiistOff is adopted on the bench (the write format itself is known).

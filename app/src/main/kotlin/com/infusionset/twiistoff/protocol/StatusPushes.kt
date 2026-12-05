@@ -15,6 +15,34 @@ object StatusPushes {
 
     const val LOOP_STATUS_OPCODE = 0x8705
     const val CGM_STATUS_OPCODE = 0x8304
+    const val PUMP_STATUS_OPCODE = 0x0200
+
+    /** The three pushes the pump sends on the command channel. */
+    val PUSH_OPCODES: Set<Int> = setOf(PUMP_STATUS_OPCODE, CGM_STATUS_OPCODE, LOOP_STATUS_OPCODE)
+
+    /**
+     * Which pushes get an answer (`opcode + 0x80`, echoing the push's seq) when answering is on. The pump
+     * sends one push at a time and resends it every ~5 s until it is answered (its engineering log says
+     * "Retry Pump Status send" or "Retry CGM Status send" each time); the next push waits behind it. So a
+     * client that answers the pumpStatus push alone gets the cgmStatus push resent every 5 s and no new
+     * status. A client that answers nothing gets the same status every 5 s and no cgmStatus or loopStatus.
+     * By default all three are answered; [answerSet] narrows it for a bench test.
+     */
+    fun shouldAnswer(opcode: Int, answerSet: Set<Int> = PUSH_OPCODES): Boolean = opcode in answerSet
+
+    /**
+     * Parse the `answer=` list of a REST arm: null, empty or `all` = all three pushes; otherwise hex opcodes
+     * separated by commas (`0200,8304`), each one of [PUSH_OPCODES]. Throws IllegalArgumentException otherwise.
+     */
+    fun answerSet(spec: String?): Set<Int> {
+        val s = spec?.trim().orEmpty()
+        if (s.isEmpty() || s.equals("all", ignoreCase = true)) return PUSH_OPCODES
+        return s.split(',').map { it.trim().removePrefix("0x").removePrefix("0X") }.filter { it.isNotEmpty() }.map {
+            val op = it.toIntOrNull(16) ?: throw IllegalArgumentException("answer: '$it' is not a hex opcode")
+            require(op in PUSH_OPCODES) { "answer: 0x%04X is not a push (0200, 8304, 8705)".format(op) }
+            op
+        }.toSet()
+    }
 
     /** Payload size of every loopStatus push in the corpus (frame len 47 = 20 framing + 27). */
     const val LOOP_STATUS_PAYLOAD_BYTES = 27

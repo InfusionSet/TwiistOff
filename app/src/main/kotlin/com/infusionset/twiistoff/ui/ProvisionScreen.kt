@@ -53,6 +53,7 @@ fun ProvisionScreen(vm: MainViewModel) {
     var blob by remember { mutableStateOf("") }
     var review by remember { mutableStateOf<ReplacementData.Preview?>(null) }
     var confirmWrite by remember { mutableStateOf(false) }
+    var confirmHandshake by remember { mutableStateOf(false) }
 
     val serial = status.name ?: status.address
     val charPresent = gatt.flatMap { it.characteristics }
@@ -147,6 +148,33 @@ fun ProvisionScreen(vm: MainViewModel) {
 
         Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Registration handshake (pairing mode)", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Runs the pump's registration sequence in one controlled call on the " +
+                        "unarmed, fully bonded pairing-mode connection: read SRI → read the stored blob → " +
+                        "write → read back, with no fixed delays (the pump's sequence is state-driven). One " +
+                        "notify subscription is held for the whole sequence and the pump's own FF|status " +
+                        "notifications decide the verdict, so a record push during the write cannot be " +
+                        "mistaken for the ack. Needs MTU 247 and a settled bond.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedButton(
+                    onClick = { confirmHandshake = true },
+                    enabled = review?.valid == true && !pumpState.armed && !busy,
+                ) {
+                    Text(
+                        when {
+                            pumpState.armed -> "Disconnect and re-enter pairing mode first"
+                            review?.valid != true -> "Review a blob first"
+                            else -> "Run read → write → read back"
+                        },
+                    )
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Verify / readback", style = MaterialTheme.typography.titleSmall)
                 Text(
                     "A plain GATT read of ${ReplacementData.CHARACTERISTIC} is refused, so readback uses " +
@@ -199,6 +227,30 @@ fun ProvisionScreen(vm: MainViewModel) {
                 }) { Text("Write replacement data") }
             },
             dismissButton = { TextButton(onClick = { confirmWrite = false }) { Text("Cancel") } },
+        )
+    }
+
+    if (confirmHandshake && review != null) {
+        val r = review!!
+        AlertDialog(
+            onDismissRequest = { confirmHandshake = false },
+            title = { Text("Run the registration handshake on this pump?") },
+            text = {
+                Text(
+                    "Pump: ${serial ?: "unknown"}\nblob: ${r.size} bytes\nsha256: ${r.sha256}\n" +
+                        "expires: ${r.expirationUtc ?: "unknown"}\n\n" +
+                        "Read SRI → read stored blob → write → read back, all in one call on the " +
+                        "unarmed pairing-mode connection. This writes provisioning credential data and cannot " +
+                        "be undone from the phone. Bench pump only, never a pump in use.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmHandshake = false
+                    vm.registrationHandshake(blob)
+                }) { Text("Run handshake") }
+            },
+            dismissButton = { TextButton(onClick = { confirmHandshake = false }) { Text("Cancel") } },
         )
     }
 }

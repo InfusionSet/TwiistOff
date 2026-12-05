@@ -58,7 +58,7 @@ import com.infusionset.twiistoff.ui.components.StatusPill
  * Spine: Scan → Connect → Bond/PIN → MTU 247 → Registration/blob readback → Arm (LTSS) → Ready.
  */
 @Composable
-fun ConnectScreen(vm: MainViewModel) {
+fun ConnectScreen(vm: MainViewModel, onNavigate: (String) -> Unit = {}) {
     val status by vm.status.collectAsState()
     val bond by vm.bondState.collectAsState()
     val pump by vm.pumpState.collectAsState()
@@ -85,6 +85,7 @@ fun ConnectScreen(vm: MainViewModel) {
     var granted by remember { mutableStateOf(hasBlePermissions(ctx)) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         granted = hasBlePermissions(ctx)
+        vm.refreshPermissions()
     }
     LaunchedEffect(Unit) { if (!granted) permLauncher.launch(requiredBlePermissions()) }
 
@@ -98,6 +99,9 @@ fun ConnectScreen(vm: MainViewModel) {
                 "pairing mode (cassette off, battery out/in) before it will advertise.",
             style = MaterialTheme.typography.bodySmall,
         )
+
+        // Notifications, battery optimisation, alarms: what Android needs to keep the app working in the background.
+        PermissionsMissingCard(vm, onNavigate)
 
         // 0 — PREVIOUS SESSION: the automatic reconnect + re-arm of the remembered pump.
         ReconnectPanel(vm)

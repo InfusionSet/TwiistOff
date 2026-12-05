@@ -53,6 +53,7 @@ nav:
       - App tour: using/app-tour.md
       - Pairing and setup: using/pairing-and-setup.md
       - Bonding and export: using/bonding-and-export.md
+      - Permissions and files: using/permissions-and-files.md
       - Bench testing: using/bench-testing.md
       - Self-diagnosis: using/self-diagnosis.md
       - REST API: using/rest-api.md
@@ -71,5 +72,3 @@ nav:
   - Real Looping Drivers:
       - drivers/index.md
       - AndroidAPS: drivers/androidaps.md
-      - Loop: drivers/loop.md
-      - Trio: drivers/trio.md

@@ -66,14 +66,27 @@ it is accepted (verify `01`), so a limits change is `stopBasal` → `0x800A` →
 - One write at a time, 400 ms apart, each sent once. A refused write (NACK) is recorded and the run
   goes on, so the report shows exactly which writes landed. A write whose answer is lost (outcome
   unknown) or that could not be sent ends the run; the operator decides whether to run it again.
-- A write the pump's firmware is too old for is skipped and reported (firmware gates:
-  [Command catalogue](commands.md#firmware-gates)).
+- A write whose firmware gate is above the pump's firmware is not sent; it is skipped and reported
+  (firmware gates: [Command catalogue](commands.md#firmware-gates)).
 - Then it waits up to 12 s for `configurationState` to reach `0x1FFF` and sends `verifyTherapySettings`.
+- While basal runs it never sends `0x800A`. When the pump is known to hold the stored limits they are
+  reported "unchanged, not rewritten". When the stored limits differ from the pump's, the whole run is
+  refused before anything is sent. When it is not known (a new phone), the other writes go out and the
+  closing verify decides: `01` means the pump holds the limits too.
 
 **Editing one setting** stores the new value and writes only the settings whose wire value changed
 (delivery limits first when they changed, because the basal and carb-ratio messages carry the max
-basal rate), then re-verifies. A setting changed in the app but not yet accepted by the pump (an
-import, a preset, an edit whose write failed) stays marked "not written".
+basal rate), then re-verifies. A limits change while basal runs is stored but not sent: the Change
+delivery limits wizard (§6.3) writes it with basal stopped.
+
+**"Not written".** For each setting TwiistOff keeps the value the pump last confirmed: a write it
+accepted, or a verify `01`. A verify `01` proves the 11 settings it compares whole: the four patterns
+(through their CRCs), the delivery limits, the loop targets, the CGM low and high alerts, the display
+range, one-button bolus and the insulin model. The pump answers `01` whatever the low-insulin and
+walk-away fields hold, and the record carries only part of the audio and CGM signal-loss settings and
+none of the other five, so those nine are confirmed only by a write. A setting whose stored value the
+pump is not known to hold is marked "not written": after an edit whose write failed, a preset, or an
+import with values other than the confirmed ones (on a new phone, all 20 until the verify and writes).
 
 **Bounds TwiistOff applies before writing:** max basal 0.05–22.00 U/h; max bolus 0.05–25.00 U; every
 basal slot at or below the max basal; insulin sensitivity 1–400 mg/dL per U; carb ratio 1.0–150.0 g
@@ -245,7 +258,8 @@ what happened (Silence the alarm while it sounds)
 ```
 connected and armed
   -> Suspend Insulin Delivery (stopBasal 0x8103); the change command is refused while basal runs
-  -> batteryChange 0x8805 (cassetteChange 0x8804 on firmware older than RIS 13.54)
+  -> batteryChange 0x8805 (sent only on RIS messages 13.54 or later; below that the wizard stops
+     here and sends nothing)
   -> remove the cassette, swap the battery, attach the SAME cassette
   -> the pump restarts (keeps its settings and reservoir record); reconnect and arm
   -> cassette attached and self-tested
@@ -289,6 +303,22 @@ in cassette-change mode
   -> the pump restarts -> re-arm -> cassette attached and self-tested
   -> same cassette or a new one? -> verify 01 -> start basal   (new -> new-cassette set-up)
 ```
+
+**Change delivery limits** — the pump refuses `setDeliveryLimits 0x800A` with `0x13ED` while basal
+runs, and accepts it with basal stopped. Opened from Therapy settings (**Change delivery limits**).
+
+```
+connected and armed
+  -> new delivery limits: not known whether the pump holds them? verify first (01 = nothing to change)
+  -> Suspend Insulin Delivery (stopBasal 0x8103); skipped when basal is already stopped,
+     waits while a bolus runs
+  -> write the limits (0x800A) and every setting still marked unwritten, limits first
+  -> verify 01 -> start basal
+```
+
+Outside this wizard, TwiistOff never sends `0x800A` while basal runs: Configure and the settings writes
+leave an unchanged limits setting alone (verify still answers `01`) and refuse a changed one with nothing
+sent.
 
 A **new-cassette set-up** (chosen in a wizard, or started from the cassette set-up page) does not
 trust the old cassette's prime-done bit: fill and prime must be sent by the app again.

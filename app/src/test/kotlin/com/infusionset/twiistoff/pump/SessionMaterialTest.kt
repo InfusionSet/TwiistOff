@@ -30,6 +30,7 @@ class SessionMaterialTest {
         chainToken = 0x51D4
         chainStarted = true
         statusCount = 42
+        pushCount = 43
         inFlight = true
         armedLtss = "00112233445566778899aabbccddeeff"
     }
@@ -52,6 +53,7 @@ class SessionMaterialTest {
         assertEquals("therapy token must be re-seeded from the new session", 0, s.chainToken)
         assertEquals("token chain ownership must be dropped", false, s.chainStarted)
         assertEquals("status-frame counter is per session", 0L, s.statusCount)
+        assertEquals("push counter is per session", 0L, s.pushCount)
         assertEquals("in-flight flag must not leak", false, s.inFlight)
         assertEquals("armed LTSS must not survive", "", s.armedLtss)
     }

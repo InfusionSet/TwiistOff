@@ -22,6 +22,10 @@ object RecoveryWizards {
         REARM("Pump restarted", "The pump restarted: re-arm on the same link, then resume."),
         NEW_PHONE("New phone or reinstall", "Bond this phone, enter or import the pump's key, arm, and bring the settings over."),
         CHANGE_MODE("Cassette-change mode", "The pump waits for a restart (0x0400) before it takes a cassette again."),
+        CHANGE_LIMITS(
+            "Change delivery limits",
+            "The pump takes new delivery limits only with basal stopped: suspend delivery, write the limits, verify, start basal.",
+        ),
     }
 
     /** Buttons a step can offer. Each maps to one [SetupRunner] call (or a page). */
@@ -47,6 +51,7 @@ object RecoveryWizards {
         OPEN_BATTERY_WIZARD("Open battery change"),
         ADJUST_VOLUME("Correct the cassette volume"),
         START_BASAL("Start basal"),
+        WRITE_LIMITS("Write the limits"),
     }
 
     enum class StepState { DONE, NOW, WAIT, LATER, SKIPPED }
@@ -67,6 +72,13 @@ object RecoveryWizards {
         val choices: RecoveryChoices = RecoveryChoices(),
         /** Last verify answer this session. */
         val verifyMatch: Boolean? = null,
+        /** The app's delivery limits (0.01 U/h, 0.01 U). */
+        val maxBasalUe2: Int? = null,
+        val maxBolusUe2: Int? = null,
+        /** Whether the pump holds the app's delivery limits ([SettingsLedger.pumpHolds]); null = unknown. */
+        val limitsHeld: Boolean? = null,
+        /** Clock for "a bolus is still moving". */
+        val nowMs: Long = System.currentTimeMillis(),
     )
 
     /** The wizard a pump condition calls for (null when none applies). */
@@ -86,6 +98,7 @@ object RecoveryWizards {
         Kind.REARM -> rearm(input)
         Kind.NEW_PHONE -> newPhone(input)
         Kind.CHANGE_MODE -> changeMode(input)
+        Kind.CHANGE_LIMITS -> changeLimits(input)
     }
 
     /** The current step (first NOW or WAIT), or null when every step is done. */
@@ -181,7 +194,7 @@ object RecoveryWizards {
     private fun batteryChange(i: Input): List<Step> {
         val s = i.state
         val c = i.choices
-        val delivering = (s.basalRateUe2 ?: 0) > 0
+        val delivering = s.basalRunning
         val restarted = restarted(i)
         val steps = if (c.changeCommandSent) mutableListOf<Step>() else mutableListOf(armedStep(i))
         steps += Step(
@@ -194,8 +207,7 @@ object RecoveryWizards {
             else "Basal is stopped.",
             if (delivering && !restarted) listOf(Act.STOP_BASAL) else emptyList(),
         )
-        val ris = s.risMessagesVersion
-        val cmd = if (RisGate.supported(0x8805, ris)) "batteryChange 0x8805" else "cassetteChange 0x8804 (firmware older than 13.54)"
+        val refusal = SetupRunner.batteryChangeRefusal(s.risMessagesVersion)
         steps += Step(
             "Tell the pump a battery change starts",
             when {
@@ -203,9 +215,10 @@ object RecoveryWizards {
                 delivering || !s.armed -> StepState.LATER
                 else -> StepState.NOW
             },
-            "Sends $cmd before the battery comes out. Its effect on the pump's state is not yet confirmed on the bench; " +
-                "the restart below is what matters.",
-            listOf(Act.BATTERY_CHANGE),
+            if (refusal != null) "Not offered: $refusal."
+            else "Sends batteryChange 0x8805 before the battery comes out. Its effect on the pump's state is not yet " +
+                "confirmed on the bench; the restart below is what matters.",
+            if (refusal != null) emptyList() else listOf(Act.BATTERY_CHANGE),
         )
         val linkBack = i.connected && s.armed && !s.commandPath.blocksTherapy
         steps += Step(
@@ -345,6 +358,100 @@ object RecoveryWizards {
         return steps
     }
 
+    /**
+     * Change the delivery limits. The pump refuses `setDeliveryLimits` 0x800A with `0x13ED` while basal runs
+     * and accepts it with basal stopped, so: (verify, when it is not known whether the pump already holds
+     * them,) suspend delivery, write the limits (with any other unwritten setting, limits first), verify,
+     * start basal. Starts from the pump's state: a pump that holds the limits needs nothing; a stopped pump
+     * skips the stop.
+     */
+    private fun changeLimits(i: Input): List<Step> {
+        val s = i.state
+        val held = i.limitsHeld
+        val running = PumpConditions.basalRunning(s)
+        val stoppedHere = i.choices.wizard == Kind.CHANGE_LIMITS.name && i.choices.basalStopped
+        val limits = if (i.maxBasalUe2 != null && i.maxBolusUe2 != null) {
+            "max basal %.2f U/h, max bolus %.2f U".format(i.maxBasalUe2 / 100.0, i.maxBolusUe2 / 100.0)
+        } else {
+            "this app's limits"
+        }
+        val askVerify = held == null && i.verifyMatch != false && !stoppedHere
+        val steps = mutableListOf(armedStep(i))
+        steps += Step(
+            "New delivery limits",
+            when {
+                !s.armed -> StepState.LATER
+                askVerify -> StepState.NOW
+                else -> StepState.DONE
+            },
+            "This app's limits: $limits (edit them in Settings first). " + when {
+                held == true -> "The pump holds them."
+                held == false -> "The pump holds different limits: they are written below, with basal stopped."
+                i.verifyMatch == false -> "Verify answered 00, so a setting differs: the limits are written below, with basal stopped."
+                else -> "It is not known whether the pump holds them. Verify first: if it answers 01, nothing needs to change."
+            },
+            if (askVerify && s.armed) listOf(Act.VERIFY) else emptyList(),
+        )
+        val bolus = PumpConditions.bolusRunning(s, i.nowMs)
+        steps += Step(
+            "Suspend Insulin Delivery",
+            when {
+                held == true && stoppedHere -> StepState.DONE
+                held == true -> StepState.SKIPPED
+                !s.armed -> StepState.LATER
+                running && bolus -> StepState.WAIT
+                running -> StepState.NOW
+                else -> StepState.DONE
+            },
+            when {
+                held == true && stoppedHere -> "Basal was stopped for the write."
+                held == true -> "Not needed: the pump already holds these limits."
+                running && bolus -> "A bolus is running: let it finish first (stopping basal would stop it)."
+                running -> "Basal is running (%.2f U/h). The pump refuses new delivery limits while it runs. Suspending also ends a temp basal."
+                    .format((s.basalRateUe2 ?: 0) / 100.0)
+                else -> "Basal is stopped."
+            },
+            if (s.armed && running && !bolus && held != true) listOf(Act.STOP_BASAL) else emptyList(),
+        )
+        steps += Step(
+            "Write the delivery limits",
+            when {
+                held == true -> StepState.DONE
+                !s.armed || running -> StepState.LATER
+                else -> StepState.NOW
+            },
+            if (held == true) {
+                "The pump holds $limits."
+            } else {
+                "setDeliveryLimits 0x800A with $limits, then any other setting still marked unwritten (the basal and " +
+                    "carb patterns carry the max basal rate). The pump accepts it with basal stopped."
+            },
+            if (held != true && s.armed && !running) listOf(Act.WRITE_LIMITS) else emptyList(),
+        )
+        steps += Step(
+            "Verify settings",
+            when {
+                held == true && i.verifyMatch == true -> StepState.DONE
+                held == true && s.armed -> StepState.NOW
+                else -> StepState.LATER
+            },
+            when {
+                held == true && i.verifyMatch == true -> "verify answered 01: the pump holds this app's settings."
+                held == true && i.verifyMatch == false ->
+                    "verify answered 00: another setting differs. Write the settings still marked unwritten (Settings), or rewrite all, then verify."
+                else -> "verifyTherapySettings 0x800F must answer 01 before basal starts."
+            },
+            when {
+                held != true || !s.armed -> emptyList()
+                i.verifyMatch == false -> listOf(Act.VERIFY, Act.CONFIGURE)
+                i.verifyMatch != true -> listOf(Act.VERIFY)
+                else -> emptyList()
+            },
+        )
+        steps += resumeStep(i, ready = held == true && i.verifyMatch == true && !running)
+        return steps
+    }
+
     // ---- Shared steps -------------------------------------------------------------------------
 
     private fun armedStep(i: Input): Step = Step(
@@ -469,7 +576,7 @@ object RecoveryWizards {
         if (newSetUp) {
             out += Step(
                 "New-cassette set-up",
-                if ((s.basalRateUe2 ?: 0) > 0) StepState.DONE else StepState.NOW,
+                if (s.basalRunning) StepState.DONE else StepState.NOW,
                 "Fill, prime (drops - stop), prime complete, configure if needed, verify and start basal.",
                 listOf(Act.OPEN_CASSETTE_SETUP),
             )
@@ -510,7 +617,7 @@ object RecoveryWizards {
     )
 
     private fun resumeStep(i: Input, ready: Boolean): Step {
-        val delivering = (i.state.basalRateUe2 ?: 0) > 0
+        val delivering = i.state.basalRunning
         return Step(
             "Start basal",
             when {

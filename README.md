@@ -6,11 +6,11 @@
 
 <p align="center"><em>A proof-of-concept driver and bench-testing tool for the Sequel Twiist insulin pump. For test hardware only. Never for use on a person.</em></p>
 
-> **Where things stand (3 Dec 2026):** If you already have your pump's key, TwiistOff can do the everyday
+> **Where things stand (4 Dec 2026):** If you already have your pump's key, TwiistOff can do the everyday
 > work of a simple pump driver on a saline bench: pair, fill and prime, run basal, give and stop boluses,
 > set temp basals, change settings, ride out a pulled cassette or a blocked line, and read back the pump's
-> own log. All of it is written up on the docs site as what a driver needs, and real drivers for
-> AndroidAPS and Loop are under way, with Trio to follow (none is ready to loop yet). The big missing
+> own log. All of it is written up on the docs site as what a driver needs, and an AndroidAPS driver is
+> in progress (not ready to loop, and its code is not public yet). The big missing
 > piece hasn't moved: there's still no way to get that key except through the official app's
 > registration, and extended boluses and a one-button setup for a brand-new pump aren't done yet.
 
@@ -62,6 +62,13 @@ Legend: ✅ exercised live on an off-body saline bench (one pump unit) · 🧪 s
 on the bench · ⛔ not solved. **Full detail, every TBD and the app's known gaps:
 [the status page](https://infusionset.github.io/TwiistOff/status/).**
 
+> **Tested pump firmware.** TwiistOff is tested on one pump firmware only: **RIS messages 13.76, events 14.32**. A pump on older or
+> newer firmware may behave differently, and that could break TwiistOff in ways it cannot detect. New pumps
+> may ship on older firmware, which the manufacturer's app updates when it pairs the pump. TwiistOff does
+> not update pump firmware. On any other firmware it shows an **untested pump firmware** warning on the
+> phone and in `GET /status`, `GET /pump/ready`, `GET /pump/state` and `GET /pump/conditions`; it still
+> reads status.
+
 ## What it does
 
 - Scans, connects and bonds with the label PIN; arms the AES-CCM session with your pump's key → [pairing and setup](https://infusionset.github.io/TwiistOff/using/pairing-and-setup/)
@@ -78,6 +85,7 @@ on the bench · ⛔ not solved. **Full detail, every TBD and the app's known gap
 - **No automated insulin delivery** and no dosing logic of any kind; no CGM integration.
 - **No registration and no cloud traffic.** It cannot obtain a pump's key; you supply your own pump's.
 - No full fresh-pump setup from one button yet (the settings step is manual).
+- No pump firmware updates, and no testing on any firmware but RIS messages 13.76 / events 14.32 (above).
 - It does not bypass, patch or redistribute any manufacturer app, and it is not suitable for therapy.
 
 ## Documentation
@@ -89,9 +97,9 @@ on the bench · ⛔ not solved. **Full detail, every TBD and the app's known gap
 - [What a driver needs](https://infusionset.github.io/TwiistOff/driver/) — the protocol reference: what any
   looping driver needs from the pump (BLE and session, crypto, status fields, alarms, setup and recovery,
   delivery, the pump log, every command).
-- [Real looping drivers](https://infusionset.github.io/TwiistOff/drivers/) — where the AndroidAPS and Loop drivers
-  stand, and Trio's plan. None is ready to loop; what everyone else is missing is a way to get a pump's
-  key, not the drivers.
+- [Real looping drivers](https://infusionset.github.io/TwiistOff/drivers/) — where the AndroidAPS driver
+  stands. It is in progress, not ready to loop, and its code is not public yet; what everyone else is missing
+  is a way to get a pump's key, not the driver.
 - The same pages are in this repository's [`docs/`](docs/index.md) folder if you'd rather read them on GitHub.
 - Changes: [CHANGELOG.md](CHANGELOG.md) · Secrets hygiene: [SECURITY.md](SECURITY.md)
 

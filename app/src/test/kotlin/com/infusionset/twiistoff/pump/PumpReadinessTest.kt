@@ -37,6 +37,14 @@ class PumpReadinessTest {
     }
 
     @Test
+    fun `untested firmware is a note on readiness, never a blocker`() {
+        val r = PumpReadiness.evaluate(state(basal = 0).copy(risMessagesVersion = 13_053, risEventsVersion = 14_009))
+        assertTrue(r.canDeliver)
+        assertTrue(r.notes.toString(), r.notes.contains("untested pump firmware 13.53 / 14.09 (tested: 13.76 / 14.32)"))
+        assertTrue(PumpReadiness.evaluate(state(basal = 0).copy(risMessagesVersion = 13_076, risEventsVersion = 14_032)).notes.isEmpty())
+    }
+
+    @Test
     fun `0x007B with basal running is delivering`() {
         val r = PumpReadiness.evaluate(state(basal = 200))
         assertTrue(r.canDeliver)

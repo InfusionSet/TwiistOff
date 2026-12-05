@@ -105,7 +105,12 @@ fun MonitorScreen(vm: MainViewModel) {
             MetricRow("Pump sounding", com.infusionset.twiistoff.pump.PumpConditions.audioText(s.notificationAudioBitField))
             MetricRow("Configuration", s.configurationState?.let { if (it == 0x1FFFL) "configured (0x1FFF)" else "0x%04X - NOT configured".format(it) })
             MetricRow("Pump loop status", s.loopStatus?.let { l -> listOfNotNull(l.ringColorName, l.grayReasonName, l.calculationStageName).joinToString(" · ") + if ((l.notificationAudioBits ?: 0) != 0) " · sounding " + com.infusionset.twiistoff.pump.PumpConditions.audioText(l.notificationAudioBits) else "" })
-            MetricRow("Firmware (RIS messages)", com.infusionset.twiistoff.pump.RisGate.format(s.risMessagesVersion))
+            MetricRow(
+                "Firmware (RIS messages / events)",
+                com.infusionset.twiistoff.pump.RisGate.pair(s.risMessagesVersion, s.risEventsVersion) +
+                    (s.firmwareWarning?.let { " - $it" } ?: ""),
+                emphasis = s.firmwareWarning != null,
+            )
         }
 
         SectionCard(title = "Session") {

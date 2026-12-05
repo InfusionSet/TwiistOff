@@ -2,7 +2,7 @@
 
 TwiistOff is a proof-of-concept driver and bench-testing app for the Sequel Twiist insulin pump. These
 docs cover three things: **using the app** on a bench, **what a driver needs** from the pump (the protocol
-reference), and where the **real looping drivers** for AndroidAPS, Loop and Trio stand.
+reference), and where the **real looping driver** for AndroidAPS stands.
 Everything here was learned from one pump unit on an off-body saline bench.
 
 > **⚠️ Bench hardware only.** Never connect TwiistOff to a pump that is attached to a person. Saline or
@@ -42,15 +42,13 @@ known unknown (**TBD**).
 
 ## Real looping drivers
 
-None is ready to loop; each is built to run on a bench with your own pump's key. The missing piece for everyone else is a way
-to get a pump's key (provisioning), not the drivers.
+An AndroidAPS driver is in progress; it is not ready to loop and its code is not public yet. It is built to run on a bench
+with your own pump's key. The missing piece for everyone else is a way to get a pump's key (provisioning), not the driver.
 
 | Page | What it covers |
 |------|----------------|
-| [Overview](drivers/index.md) | The drivers, where their code is, and what stands in the way |
-| [AndroidAPS](drivers/androidaps.md) | The AndroidAPS driver: state, what works, what is stubbed, building it |
-| [Loop](drivers/loop.md) | The Loop driver: the iOS pump kit TwiistKit |
-| [Trio](drivers/trio.md) | Trio support through TwiistKit, after its first pass |
+| [Overview](drivers/index.md) | The drivers and what stands in the way |
+| [AndroidAPS](drivers/androidaps.md) | The AndroidAPS driver: state, what works, what is stubbed |
 
 ## Conventions
 

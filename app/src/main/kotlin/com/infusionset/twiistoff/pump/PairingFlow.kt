@@ -167,6 +167,8 @@ object PairingFlow {
         val primingStatus: Int? = null,
         /** `pumpStatus` bytes 42-43: current basal rate in 0.01 U/h. */
         val basalRateUe2: Int? = null,
+        /** Basal running from `therapyState` ([TherapyState.basalRunning]); null = fall back to rate > 0. */
+        val basalRunning: Boolean? = null,
         /** `pumpStatus` bytes 80-81: prime volume delivered so far, 0.01 U (live prime display). */
         val primeVolumeUe2: Int? = null,
         /** `pumpStatus` bytes 22-23: volume remaining in the cassette, 0.01 U (observable only). */
@@ -702,7 +704,7 @@ object PairingFlow {
     }
 
     private fun startBasalStep(input: Input): Step {
-        val delivering = (input.basalRateUe2 ?: 0) > 0
+        val delivering = input.basalRunning ?: ((input.basalRateUe2 ?: 0) > 0)
         val state = when {
             input.basalStartSent || delivering -> StepState.DONE
             !input.armed || !input.primeDone -> StepState.TODO
@@ -737,7 +739,7 @@ object PairingFlow {
     }
 
     private fun readyStep(input: Input): Step {
-        val done = input.basalStartSent || (input.basalRateUe2 ?: 0) > 0
+        val done = input.basalStartSent || (input.basalRunning ?: ((input.basalRateUe2 ?: 0) > 0))
         return Step(
             StepId.READY,
             "Ready",

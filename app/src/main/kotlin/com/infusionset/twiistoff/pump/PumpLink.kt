@@ -25,13 +25,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -84,6 +87,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         val insulinRemainingPercent: Int? = null,
         /** Current basal rate in 0.01 U/h (bytes 42-43). During a temp basal this is the delivered rate. */
         val basalRateUe2: Int? = null,
+        /** `therapyState` (bytes 26-29), the bit set of what is running ([TherapyState]); null until a status decodes. */
+        val therapyState: Long? = null,
         /** Requested temp-basal duration in minutes (bytes 46-47; 0 when no temp basal is active). */
         val tempBasalDurationRequestedMin: Int? = null,
         /** Remaining temp-basal duration in minutes (bytes 48-49; counts down, 0 when finished). */
@@ -166,11 +171,19 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         val lastTherapyOutcome: String? = null,
         /** Pump RIS messages version from `e5332001` (major * 1000 + minor, e.g. 13076 = 13.76); null until seen. */
         val risMessagesVersion: Int? = null,
+        /** Pump RIS events version from `e5332001` (e.g. 14032 = 14.32); null until seen. */
+        val risEventsVersion: Int? = null,
         /** `e5332001` operating mode: 0 = bootloader, 1 = full application. */
         val risOperatingMode: Int? = null,
         /** Wall-clock ms of the last `e5332023` session re-key notification; null if none this session. */
         val lastRekeyAtMs: Long? = null,
-    )
+    ) {
+        /** Basal is running (pattern, also in a 0.00 U/h slot, temp or loop override): [TherapyState.basalRunning]. */
+        val basalRunning: Boolean get() = TherapyState.basalRunning(therapyState, basalRateUe2)
+
+        /** "untested pump firmware 13.53 / 14.09 (tested: 13.76 / 14.32)" off the tested firmware; else null. */
+        val firmwareWarning: String? get() = RisGate.firmwareWarning(risMessagesVersion, risEventsVersion)
+    }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(State())
@@ -251,6 +264,20 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     /** Whether to answer the pump''s status broadcasts with op+0x80 (experimental). */
     @Volatile
     var respondToStatus: Boolean = false
+
+    /** Which pushes are answered when [respondToStatus] is on: see [StatusPushes.shouldAnswer]. */
+    @Volatile
+    var answerOpcodes: Set<Int> = StatusPushes.PUSH_OPCODES
+
+    /**
+     * Serialises [send]: the packet number is read, sealed, written and advanced as one step. Answers to
+     * pushes are sent from their own coroutines, outside [commandMutex], so without this an answer and a
+     * command (or two answers) could seal the same packet number.
+     */
+    private val sendMutex = Mutex()
+
+    /** The session's packet counter; [State.nextPacket] only mirrors it for display. See [PacketCounter]. */
+    private val packets = PacketCounter()
 
     /**
      * Re-arm automatically on the existing link when the status stream shows a pump reboot (status `seq`
@@ -385,7 +412,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     private suspend fun readRisVersions() {
         val key = keyFor("e5332001") ?: return
         val v = ble.read(key).getOrNull()?.let { RisGate.decode(it) } ?: return
-        _state.value = _state.value.copy(risMessagesVersion = v.messages, risOperatingMode = v.operatingMode)
+        _state.value = _state.value.copy(risMessagesVersion = v.messages, risEventsVersion = v.events, risOperatingMode = v.operatingMode)
     }
 
     private suspend fun armInner(ltssHex: String, afterReboot: Boolean): State {
@@ -444,14 +471,14 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         session.appSeq = startSeq
         // arm: 1-byte 0x01 write to e5332023. Frames that arrive from here are decrypted with the new
         // keys; that is how the handshake below is proven.
-        val before = session.statusCount
+        val before = session.pushCount
         ble.write(risKey, byteArrayOf(0x01), "pumplink-arm", true)
         // A real handshake means the pump STREAMS sealed frames for this session. If no frame
         // decrypts, the salt/keys we read do not match the pump's live session (an inherited BLE
         // link still serving the previous session, or an ignored arm write) - say so instead of
         // reporting a previous session as freshly armed.
         val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
-        while (session.statusCount == before && session.channel === ch &&
+        while (session.pushCount == before && session.channel === ch &&
             System.currentTimeMillis() < deadline
         ) {
             kotlinx.coroutines.delay(50)
@@ -459,11 +486,30 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         if (session.channel !== ch) {
             return failArm("BLE link dropped during the arm handshake - reconnect and arm again")
         }
-        if (session.statusCount == before) {
+        var provenByCommand = false
+        if (session.pushCount == before) {
+            // A pump whose pushes have all been answered sends nothing until its next status (about every
+            // 5 min), so no push is a normal outcome there. Prove the new keys with one read-only command
+            // instead: any reply, a NACK included, decrypts only with them.
+            val probe = probePath()
+            provenByCommand = probe.isSuccess && session.channel === ch
+            Timber.tag("PUMP").i(
+                "arm: no push within ${HANDSHAKE_TIMEOUT_MS} ms; read-only probe " +
+                    if (provenByCommand) "answered: keys proven" else "not answered: ${probe.exceptionOrNull()?.message}",
+            )
+        }
+        if (session.pushCount == before && !provenByCommand) {
             return failArm(
-                "arm handshake not confirmed within ${HANDSHAKE_TIMEOUT_MS} ms: no pumpStatus frame " +
-                    "sealed with the new session keys arrived. The BLE link may still be serving a " +
-                    "previous session - POST /disconnect, reconnect and arm again.",
+                "arm handshake not confirmed within ${HANDSHAKE_TIMEOUT_MS} ms: no push (pumpStatus, " +
+                    "cgmStatus or loopStatus) sealed with the new session keys arrived and a read-only command got no " +
+                    "answer. The BLE link may " +
+                    "still be serving a previous session - POST /disconnect, reconnect and arm again.",
+            )
+        }
+        if (session.statusCount == 0L && session.pushCount > before && !respondToStatus) {
+            Timber.tag("PUMP").w(
+                "armed on a cgmStatus/loopStatus push: the pump is resending an unanswered push and sends " +
+                    "no pumpStatus until it is answered - arm with answering on (respond=true) to clear it",
             )
         }
         _state.value = _state.value.copy(
@@ -734,7 +780,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 // e5332001: the RIS version block (five u16). Re-announced when the pump restarts.
                 channel == "e5332001" -> {
                     RisGate.decode(ev.value)?.let { v ->
-                        _state.value = _state.value.copy(risMessagesVersion = v.messages, risOperatingMode = v.operatingMode)
+                        _state.value = _state.value.copy(risMessagesVersion = v.messages, risEventsVersion = v.events, risOperatingMode = v.operatingMode)
                     }
                     observer.record(rawObservation(ev, channel, "RIS versions (messages, events, operating mode)"))
                 }
@@ -814,12 +860,13 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
             frame.payload.take(24).joinToString("") { "%02X".format(it) },
         )
         _state.value = _state.value.copy(
-            nextPacket = maxOf(_state.value.nextPacket, packet + 1),
+            nextPacket = packets.raise(packet + 1),
             lastSeq = frame.seq,
             lastStatus = if (frame.isResponseToStatus) "0x%02x seq %d".format(frame.opcode, frame.seq) else _state.value.lastStatus,
             recentFrames = (_state.value.recentFrames + line).takeLast(30),
         )
         if (frame.isResponseToStatus) {
+            session.pushCount += 1
             _state.value = _state.value.copy(lastStatus = "0x%04x seq %d".format(frame.opcode, frame.seq))
             // pumpStatus carries the running message token at payload offset 12..13 (LE).
             // It only seeds the chain before the first control command; afterwards responses own it.
@@ -854,6 +901,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                     cassetteVolumeUe2 = u16(22),
                     insulinRemainingPercent = p[40].toInt() and 0xFF,
                     basalRateUe2 = u16(42),
+                    therapyState = u16(26).toLong() or (u16(28).toLong() shl 16),
                     // Temp-basal block (bytes 41/42-43/46-51/68-69), verified live 2026-11-30:
                     // 0x8102 absolute -> basalRate = requested rate, modifier 0;
                     // 0x8101 percent  -> basalRate = percent x pattern, modifier = percent.
@@ -946,8 +994,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 // therapy number was 0x6A7A, and every later therapy command NACKed.
                 if (!session.inFlight) session.chainToken = tok
             }
-            if (respondToStatus) {
-                // The protocol can require answering each status broadcast with op+0x80, echoing its seq.
+            if (respondToStatus && StatusPushes.shouldAnswer(frame.opcode, answerOpcodes)) {
+                // Answer the push with op+0x80, echoing its seq: see StatusPushes.shouldAnswer.
                 scope.launch {
                     runCatching {
                         val reply = ch.buildFrame(frame.seq, frame.opcode + 0x80)
@@ -960,14 +1008,17 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         }
     }
 
-    private suspend fun send(frame: ByteArray): Long {
+    private suspend fun send(frame: ByteArray): Long = sendMutex.withLock {
         val ch = session.channel ?: error("not armed")
-        val packet = _state.value.nextPacket
+        // The counter, not the state flow: a receive handler copying the whole state could hand back a
+        // stale number (bench 2026-12-04, two frames sealed with one packet number, the pump dropped the link).
+        val packet = packets.current()
         val wire = ch.seal(packet, frame)
         val cmdKey = keyFor("e5332018") ?: keyFor("e5332018")
         ble.write(cmdKey ?: "e5332018", wire, "pumplink-cmd", false)
-        _state.value = _state.value.copy(nextPacket = packet + 1)
-        return packet
+        val next = packets.raise(packet + 1)
+        _state.update { it.copy(nextPacket = maxOf(it.nextPacket, next)) }
+        packet
     }
 
     /**
@@ -1586,6 +1637,12 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         val adopted: Boolean? = null,
         val ackHex: String? = null,
         val ackNote: String? = null,
+        /** A standalone `FF|status` with a non-zero status in the write window: the pump flagged the write. */
+        val rejected: Boolean? = null,
+        /** Every standalone FF code seen in the write window, in order (e.g. `["FF01"]`). */
+        val ackCodes: List<String> = emptyList(),
+        /** Data packets of record pushes the pump sent during the write (their terminators are not the ack). */
+        val pushPackets: Int = 0,
     )
 
     /**
@@ -1602,9 +1659,9 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
 
     /**
      * Write one replacement blob to `e5332027`, echoing each write result. The blob is 608-610
-     * bytes (538-byte info + a 70-72-byte DER ECDSA P-256 signature) and the BLE write count is
-     * derived from its actual length in [ReplacementData.CHUNK_SIZE]-byte pieces (609 -> 243/243/123,
-     * 608 -> 243/243/122, 610 -> 243/243/124).
+     * bytes (538-byte info + a 70-72-byte DER ECDSA P-256 signature), sent with its CRC32 as
+     * packet-numbered writes [ReplacementData.framedChunks] (609 -> 244/244/128, 608 -> 244/244/127,
+     * 610 -> 244/244/129).
      *
      * Requires an armed session (and therefore MTU 247, which [arm] enforces) - the pump only
      * accepts provisioning data on an authenticated channel.
@@ -1620,9 +1677,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
     ): Result<ReplacementWrite> {
         // Registration writes the blob in PAIRING MODE, before arming: the write runs on the
         // pairing/registration connection, not an armed session (all three packets are written before
-        // the AES key is set). An armed write transfers (FF00) but did NOT durably adopt (bench
-        // 2026-12-01), so the pairing-mode path is the one under test. The chunk write op is identical
-        // either way (WriteWithResponse to e5332027).
+        // the AES key is set). The armed path is kept for the bench; the pairing-mode path is the
+        // registration's. The chunk write op is identical either way (WriteWithResponse to e5332027).
         if (session.channel == null && !allowUnarmed) {
             return Result.failure(
                 IllegalStateException("not armed - replacement data needs an armed session (POST /pump/arm first), " +
@@ -1637,13 +1693,14 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                     "request it with POST /mtu?value=247 before writing"),
             )
         }
-        val chunks = runCatching { ReplacementData.chunks(blob) }.getOrElse { return Result.failure(it) }
+        // Packet-numbered write chunks: `[n | up to 243 data]`, n from 1 (see ReplacementData.framedChunks).
+        val chunks = runCatching { ReplacementData.framedChunks(blob) }.getOrElse { return Result.failure(it) }
         val key = keyFor(ReplacementData.CHARACTERISTIC)
             ?: return Result.failure(
                 IllegalStateException("characteristic ${ReplacementData.CHARACTERISTIC} not discovered (GATT not ready)"),
             )
         // Enable the e5332027 notify CCCD BEFORE writing so the pump's finalisation ack
-        // (FF00 = adopted / FF01 = flagged) is not missed.
+        // (FF 00 accepted, FF 01 bad signature, FF 02 failed the transfer check) is not missed.
         val captureAck = awaitAckMs > 0
         val alreadySubscribed = ble.subscribed.value.contains(key)
         if (captureAck && !alreadySubscribed) ble.subscribe(key)
@@ -1664,34 +1721,27 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 }
             }
         }
-        // Capture the finalisation ack: a single e5332027 notification whose responseCode byte is 0xFF
-        // (the same marker as the readback terminator), followed by the transferResult status byte.
-        var ack: ReplacementData.WriteAck? = null
+        // Capture the pump's verdict: 2-byte FF|status notifications, classified by sequence so the
+        // terminator of a record push that arrives mid-write is not mistaken for the ack (2026-12-04).
+        var ackWindow = ReplacementData.AckWindow(emptyList(), 0, null, false, false)
         var ackNote: String? = null
         if (captureAck) {
             try {
-                withTimeout(awaitAckMs) {
-                    while (true) {
-                        val value = replacementEvents.receive().value
-                        val parsed = ReplacementData.parseWriteAck(value) ?: continue
-                        if (parsed.responseCode == 0xFF) { ack = parsed; break }
-                        // Not the FF ack (a stray data packet) - keep waiting for the real ack.
-                    }
-                }
-            } catch (e: TimeoutCancellationException) {
-                ackNote = "no FF finalisation ack within ${awaitAckMs} ms on ${ReplacementData.CHARACTERISTIC} " +
-                    "- the GATT transfer completed but the pump's adoption of the blob is UNCONFIRMED"
+                ackWindow = ReplacementData.classifyWriteWindow(collectWriteWindow(awaitAckMs))
             } catch (e: Exception) {
                 ackNote = "finalisation-ack capture error: ${e.message}"
             } finally {
                 if (!alreadySubscribed) ble.unsubscribe(key)
             }
-            val a = ack
+            val a = ackWindow.ack
             if (ackNote == null) {
                 ackNote = when {
-                    a?.adopted == true -> "FF00 - pump ACCEPTED (adopted) the blob"
-                    a != null -> "${a.hex} - pump did NOT accept the blob (transferResult != 0)"
-                    else -> null
+                    ackWindow.rejected -> "${a?.hex ?: "FF??"} - pump did NOT accept the blob (transferResult != 0)"
+                    a != null -> "${a.hex} - pump ACCEPTED the transfer (adoption still needs the readback)"
+                    ackWindow.pushPackets > 0 ->
+                        "no standalone FF ack; only ${ackWindow.pushPackets} record-push packet(s) - verdict UNCONFIRMED"
+                    else -> "no FF finalisation ack within ${awaitAckMs} ms - the GATT transfer completed but the " +
+                        "pump's verdict is UNCONFIRMED"
                 }
             }
         }
@@ -1703,13 +1753,146 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 sha256 = sha,
                 chunks = written,
                 mtu = ble.status.value.mtu,
-                responseCode = ack?.responseCode,
-                transferResult = ack?.transferResult,
-                adopted = ack?.adopted,
-                ackHex = ack?.hex,
+                responseCode = ackWindow.ack?.responseCode,
+                transferResult = ackWindow.ack?.transferResult,
+                adopted = ackWindow.ack?.adopted,
+                ackHex = ackWindow.ack?.hex,
                 ackNote = ackNote,
+                rejected = ackWindow.rejected,
+                ackCodes = ackWindow.notes.filter { it.kind == ReplacementData.Note.Kind.ACK }.map { it.hex },
+                pushPackets = ackWindow.pushPackets,
             ),
         )
+    }
+
+    /**
+     * Collect the `e5332027` notifications that belong to the write window. Stops once the pump's
+     * verdict is in (a standalone FF packet) plus a short quiet grace, so a late contradicting FF
+     * (a `FF01` after a push terminator) is still captured.
+     */
+    private suspend fun collectWriteWindow(timeoutMs: Long, quietAfterAckMs: Long = 300): List<ByteArray> {
+        val values = mutableListOf<ByteArray>()
+        val start = System.currentTimeMillis()
+        var ackAt = 0L
+        while (true) {
+            val now = System.currentTimeMillis()
+            val elapsed = now - start
+            if (elapsed >= timeoutMs) break
+            if (ackAt != 0L && now - ackAt >= quietAfterAckMs) break
+            val wait = minOf(150L, timeoutMs - elapsed).coerceAtLeast(1L)
+            val ev = withTimeoutOrNull(wait) { replacementEvents.receive() } ?: continue
+            values += ev.value
+            if (ackAt == 0L && ReplacementData.classifyWriteWindow(values).ack != null) {
+                ackAt = System.currentTimeMillis()
+            }
+        }
+        return values
+    }
+
+    private suspend fun awaitSubscribed(key: String, timeoutMs: Long): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (ble.subscribed.value.contains(key)) return true
+            delay(50)
+        }
+        return false
+    }
+
+    /** One whole pairing-mode registration sequence and what the pump said at each step. */
+    data class RegistrationHandshake(
+        val sriHex: String?,
+        val blobBefore: ReplacementReadback,
+        val pauseMs: Long,
+        val write: ReplacementWrite,
+        val blobAfter: ReplacementReadback,
+        val adopted: Boolean,
+        val verdict: String,
+    )
+
+    /**
+     * The pump's registration sequence in one controlled function, on the **unarmed
+     * pairing-mode** connection: read SRI → read the stored blob → pause (where a registration's cloud
+     * call sits) → write the blob → read it back.
+     *
+     * Unlike composing the individual routes, this enables the `e5332027` notify CCCD **once** and
+     * keeps it for the whole sequence, waits for it before the first chunk,
+     * and classifies the write window by sequence, so a record push's `FF00` terminator is not taken
+     * as the ack. Nothing external — no screen press, no REST round-trip — sits between the steps.
+     */
+    suspend fun performRegistrationHandshake(
+        blob: ByteArray,
+        pauseMs: Long = 0,
+        readbackTimeoutMs: Long = 15_000,
+        ackTimeoutMs: Long = 6_000,
+    ): Result<RegistrationHandshake> {
+        if (ble.status.value.state != LinkState.CONNECTED) {
+            return Result.failure(IllegalStateException("not connected to the pump"))
+        }
+        // The registration sequence must not start on a half-finished bond: Android can report BONDED
+        // before its BONDED broadcast (2.2 s apart on 2026-12-04), and the sequence belongs after a
+        // settled bond. Waiting here is the difference between "registration write" and "readback traffic"
+        // as far as the pump is concerned.
+        if (!ble.bond.awaitBonded(20_000)) {
+            return Result.failure(
+                IllegalStateException(
+                    "the pump link is not fully bonded yet (Android has not reported BONDED for this bond); " +
+                        "wait for the bond to settle, then run the handshake again",
+                ),
+            )
+        }
+        if (session.channel != null) {
+            return Result.failure(
+                IllegalStateException(
+                    "the handshake runs on the unarmed pairing-mode connection; disconnect and re-enter " +
+                        "the pump's pairing window first",
+                ),
+            )
+        }
+        if ((ble.status.value.mtu ?: 0) < 247) {
+            return Result.failure(IllegalStateException("needs MTU 247 (current ${ble.status.value.mtu})"))
+        }
+        val key = keyFor(ReplacementData.CHARACTERISTIC)
+            ?: return Result.failure(
+                IllegalStateException("characteristic ${ReplacementData.CHARACTERISTIC} not discovered (GATT not ready)"),
+            )
+        val wasSubscribed = ble.subscribed.value.contains(key)
+        if (!wasSubscribed) ble.subscribe(key)
+        if (!awaitSubscribed(key, 5_000)) {
+            if (!wasSubscribed) ble.unsubscribe(key)
+            return Result.failure(IllegalStateException("the ${ReplacementData.CHARACTERISTIC} notify CCCD did not enable"))
+        }
+        try {
+            val sri = keyFor("e5332026")?.let { k -> ble.read(k).getOrNull() }
+            // The SRI read above is step 1; the readback must not repeat it.
+            val before = readReplacementBlob(timeoutMs = readbackTimeoutMs, readSriFirst = false)
+                .getOrElse { return Result.failure(it) }
+            if (pauseMs > 0) delay(pauseMs) // opt-in only; the pump's sequence is state-driven
+            val write = writeReplacement(blob, allowUnarmed = true, awaitAckMs = ackTimeoutMs)
+                .getOrElse { return Result.failure(it) }
+            val after = readReplacementBlob(timeoutMs = readbackTimeoutMs, readSriFirst = false)
+                .getOrElse { return Result.failure(it) }
+            val adopted = after.sha256 == write.sha256
+            val verdict = when {
+                write.rejected == true ->
+                    "REJECTED ${write.ackCodes.joinToString(",")} - the pump flagged the write"
+                adopted -> "ADOPTED - the stored record is the blob just written"
+                write.adopted == true -> "NOT ADOPTED - FF00 ack but the stored record is unchanged"
+                else -> "UNCONFIRMED - no standalone FF ack"
+            }
+            return Result.success(
+                RegistrationHandshake(
+                    sriHex = sri?.toHex(),
+                    blobBefore = before,
+                    pauseMs = pauseMs,
+                    write = write,
+                    blobAfter = after,
+                    adopted = adopted,
+                    verdict = verdict,
+                ),
+            )
+        } finally {
+            if (!wasSubscribed) ble.unsubscribe(key)
+        }
     }
 
     /** Result of reassembling the pump's stored replacement blob from e5332027 notifications. */
@@ -1747,6 +1930,8 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         expectedSha256: String? = null,
         timeoutMs: Long = 15_000,
         triggerHex: String? = "00",
+        /** Read e5332026 first (the pump's readback trigger needs it). Callers that already read it pass false. */
+        readSriFirst: Boolean = true,
     ): Result<ReplacementReadback> {
         val key = keyFor(ReplacementData.CHARACTERISTIC)
             ?: return Result.failure(
@@ -1760,12 +1945,13 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         // WRITE-WITHOUT-RESPONSE to e5332027, issued after the SRI read (e5332026) and after enabling
         // the e5332027 notify CCCD. The pump then streams the stored blob over notify. A plain
         // notify+read never triggered it on the bench (even on a fresh encrypted bond); the
-        // write-request is the missing step. The written value is not pinned yet; `triggerHex` is
-        // swept on the bench to pin it (null = skip the write, "" = empty write).
-        kotlinx.coroutines.delay(400)
-        // SRI read first (step order: SRI read, then the replacement-data readback).
-        keyFor("e5332026")?.let { sriKey -> runCatching { ble.read(sriKey) } }
-        kotlinx.coroutines.delay(150)
+        // write is the missing step: `00` (packet 0) written without response. `triggerHex` stays
+        // overridable for the bench (null = skip the write, "" = empty write).
+        // State, not timing: the CCCD is awaited above, the SRI read is the app's step order, and the
+        // terminator (packet 255) ends the read. No settle delays.
+        if (readSriFirst) {
+            keyFor("e5332026")?.let { sriKey -> runCatching { ble.read(sriKey) } }
+        }
         if (triggerHex != null) {
             val payload = runCatching { hex(triggerHex) }.getOrDefault(ByteArray(0))
             // write-without-response: does not block on an ATT response.
@@ -1900,9 +2086,12 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
                 return Result.failure(IllegalStateException(r.error))
             is com.infusionset.twiistoff.ble.WriteResult.Sent -> Unit
         }
-        val expectedPacket = _state.value.nextPacket
+        val expectedPacket = packets.current()
         val advanced = packet != null && packet == expectedPacket
-        if (advanced) _state.value = _state.value.copy(nextPacket = packet + 1)
+        if (advanced) {
+            val next = packets.raise(packet!! + 1)
+            _state.update { it.copy(nextPacket = maxOf(it.nextPacket, next)) }
+        }
         Timber.tag("PUMP").i(
             "RAW-WIRE %dB %s".format(bytes.size, frame?.let { "op=0x%04X".format(it.opcode) } ?: "unparsed"),
         )
@@ -2067,6 +2256,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         // response from being returned as the answer to the next command.
         val dropped = replies.clear()
         while (replacementEvents.tryReceive().isSuccess) { /* drain */ }
+        packets.reset()
         _state.value = State()
         if (hadSession) {
             Timber.tag("PUMP").i("session reset: $reason")
@@ -2120,7 +2310,7 @@ class PumpLink(private val ble: PumpBleManager, private val history: PumpHistory
         primingStatus = s.primingStatus,
         configurationState = s.configurationState,
         closedLoopEnabled = s.closedLoopEnabled,
-        basalDelivering = s.basalRateUe2?.let { it > 0 },
+        basalDelivering = if (s.therapyState == null && s.basalRateUe2 == null) null else s.basalRunning,
         tempBasalActive = s.tempBasalActive,
         selfTestRunning = s.selfTestPercent?.let { it in 1..99 },
         alarmCode = s.alarmCode,

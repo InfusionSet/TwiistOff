@@ -105,6 +105,18 @@ class RecoveryWizardsTest {
     }
 
     @Test
+    fun `battery change - firmware below 13_54 offers no command and sends nothing else`() {
+        val old = plan(Kind.BATTERY_CHANGE, state(basal = 0).copy(risMessagesVersion = 13_053, risEventsVersion = 14_009))
+        val c = current(old)!!
+        assertEquals("Tell the pump a battery change starts", c.title)
+        assertTrue(c.actions.isEmpty())
+        assertTrue(c.text, c.text.startsWith("Not offered:"))
+        assertFalse(c.text, c.text.contains("8804"))
+        val tested = plan(Kind.BATTERY_CHANGE, state(basal = 0).copy(risMessagesVersion = 13_076, risEventsVersion = 14_032))
+        assertEquals(listOf(Act.BATTERY_CHANGE), current(tested)!!.actions)
+    }
+
+    @Test
     fun `battery change - the battery out drops the link, so the next step is reconnect and arm`() {
         val sent = RecoveryChoices(wizard = "BATTERY_CHANGE", changeCommandSent = true, resetCountAtStart = 50)
         val dropped = RecoveryWizards.plan(
@@ -189,5 +201,88 @@ class RecoveryWizardsTest {
         val step = steps.first { it.title == "Re-arm on the same link" }
         assertEquals(StepState.WAIT, step.state)
         assertTrue(step.text, step.text.contains("unanswered"))
+    }
+
+    // ---- Change delivery limits ----------------------------------------------------------------
+
+    private fun limits(s: PumpLink.State, held: Boolean?, verify: Boolean? = null, stopped: Boolean = false, nowMs: Long = 1_000_000L) =
+        RecoveryWizards.plan(
+            Kind.CHANGE_LIMITS,
+            RecoveryWizards.Input(
+                connected = true, bonded = true, ltssStored = true, state = s,
+                choices = RecoveryChoices(wizard = Kind.CHANGE_LIMITS.name, basalStopped = stopped),
+                verifyMatch = verify, maxBasalUe2 = 2200, maxBolusUe2 = 600, limitsHeld = held, nowMs = nowMs,
+            ),
+        )
+
+    @Test
+    fun `change limits - unknown limits ask for a verify first`() {
+        val steps = limits(state(basal = 200), held = null)
+        val now = current(steps)!!
+        assertEquals("New delivery limits", now.title)
+        assertEquals(listOf(Act.VERIFY), now.actions)
+        assertTrue(now.text, now.text.contains("max basal 22.00 U/h, max bolus 6.00 U"))
+    }
+
+    @Test
+    fun `change limits - the pump already holds them, nothing to stop or write`() {
+        val steps = limits(state(basal = 200), held = true, verify = true)
+        assertNull(current(steps))
+        assertEquals(StepState.SKIPPED, steps.first { it.title == "Suspend Insulin Delivery" }.state)
+        assertEquals(StepState.DONE, steps.first { it.title == "Start basal" }.state)
+    }
+
+    @Test
+    fun `change limits - changed limits on a delivering pump start with suspending delivery`() {
+        val steps = limits(state(basal = 200), held = false)
+        val now = current(steps)!!
+        assertEquals("Suspend Insulin Delivery", now.title)
+        assertEquals(listOf(Act.STOP_BASAL), now.actions)
+        val write = steps.first { it.title == "Write the delivery limits" }
+        assertEquals(StepState.LATER, write.state)
+        assertTrue(write.actions.isEmpty())
+    }
+
+    @Test
+    fun `change limits - a running bolus is waited for, not stopped`() {
+        val s = state(basal = 200).copy(normalBolusRequestedUe2 = 100, normalBolusDeliveredUe2 = 40, bolusDeliveredAtMs = 999_000L)
+        val step = limits(s, held = false, nowMs = 1_000_000L).first { it.title == "Suspend Insulin Delivery" }
+        assertEquals(StepState.WAIT, step.state)
+        assertTrue(step.actions.isEmpty())
+    }
+
+    @Test
+    fun `change limits - verify 00 with unknown limits goes on to stop and write`() {
+        val steps = limits(state(basal = 200), held = null, verify = false)
+        assertEquals(StepState.DONE, steps.first { it.title == "New delivery limits" }.state)
+        assertEquals("Suspend Insulin Delivery", current(steps)!!.title)
+    }
+
+    @Test
+    fun `change limits - with basal stopped the write is next`() {
+        val steps = limits(state(basal = 0), held = false, stopped = true)
+        val now = current(steps)!!
+        assertEquals("Write the delivery limits", now.title)
+        assertEquals(listOf(Act.WRITE_LIMITS), now.actions)
+        assertEquals(StepState.LATER, steps.first { it.title == "Start basal" }.state)
+    }
+
+    @Test
+    fun `change limits - written and verified, start basal is offered`() {
+        val steps = limits(state(basal = 0), held = true, verify = true, stopped = true)
+        assertEquals(StepState.DONE, steps.first { it.title == "Suspend Insulin Delivery" }.state)
+        assertEquals(StepState.DONE, steps.first { it.title == "Write the delivery limits" }.state)
+        val now = current(steps)!!
+        assertEquals("Start basal", now.title)
+        assertEquals(listOf(Act.START_BASAL), now.actions)
+    }
+
+    @Test
+    fun `change limits - written but verify 00 offers verify and rewrite, not start`() {
+        val steps = limits(state(basal = 0), held = true, verify = false, stopped = true)
+        val now = current(steps)!!
+        assertEquals("Verify settings", now.title)
+        assertEquals(listOf(Act.VERIFY, Act.CONFIGURE), now.actions)
+        assertEquals(StepState.LATER, steps.first { it.title == "Start basal" }.state)
     }
 }

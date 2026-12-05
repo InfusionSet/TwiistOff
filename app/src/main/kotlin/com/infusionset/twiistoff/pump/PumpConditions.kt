@@ -108,6 +108,8 @@ object PumpConditions {
         ZERO_TEMP_BASAL(Severity.WARNING, null, emptySet()),
         BATTERY_LOW(Severity.WARNING, null, emptySet()),
         RESERVOIR_LOW(Severity.WARNING, null, emptySet()),
+        /** The pump reports firmware TwiistOff is not tested on. Warns; blocks nothing (reading status stays open). */
+        UNTESTED_FIRMWARE(Severity.WARNING, null, emptySet()),
     }
 
     /** Everything [evaluate] needs. */
@@ -158,6 +160,14 @@ object PumpConditions {
                 out += Active(Condition.NOT_ARMED, "Connected but not armed", "Arm the session on Connect (uses the stored key).")
             }
             return Result(out)
+        }
+        s.firmwareWarning?.let { w ->
+            out += Active(
+                Condition.UNTESTED_FIRMWARE,
+                w.replaceFirstChar { it.uppercase() },
+                "TwiistOff is tested only on this one firmware. Other firmware may behave differently and could break " +
+                    "this app; check every result on the pump. TwiistOff does not update pump firmware.",
+            )
         }
         val ps = s.pumpState
         if (ps == null) {
@@ -257,7 +267,7 @@ object PumpConditions {
                 "Temp basal %.2f U/h".format((s.basalRateUe2 ?: 0) / 100.0) + (s.tempBasalDurationRemainingMin?.let { ", $it min left" } ?: ""),
                 "Stop it before setting another.",
             )
-        } else if ((s.basalRateUe2 ?: 0) == 0 && out.none { it.severity == Severity.BLOCKING }) {
+        } else if (!s.basalRunning && out.none { it.severity == Severity.BLOCKING }) {
             out += Active(Condition.BASAL_STOPPED, "Basal stopped: the pump is not delivering", "Resume basal (Pump Menu or Deliver); the pump refuses a bolus or a temp basal until then.")
         }
         val alertsOther = (s.alertBits ?: 0) and REATTACH_ALERT_MASK.inv()
@@ -275,6 +285,12 @@ object PumpConditions {
         }
         return Result(out)
     }
+
+    /**
+     * Basal is running (the pattern or a temp basal). The pump refuses `setDeliveryLimits` 0x800A with
+     * `0x13ED` while it is, and accepts it once basal is stopped.
+     */
+    fun basalRunning(s: PumpLink.State): Boolean = s.tempBasalActive || s.basalRunning
 
     /** A bolus whose delivered volume is still moving (the pump keeps the last values after a stop). */
     fun bolusRunning(s: PumpLink.State, nowMs: Long): Boolean {
